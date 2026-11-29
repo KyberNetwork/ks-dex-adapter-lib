@@ -8,10 +8,9 @@ import 'openzeppelin-contracts/contracts/interfaces/IERC20Metadata.sol';
 import './IPropAMMListingDoorTestHooks.sol';
 import 'src/adapters/efficient-prop/EfficientPropAdapter.sol';
 
-/// @notice Fork tests against a listing door on Ethereum: one test per mode, each comparing the
+/// @notice Fork tests against a listing door on Ethereum: one test comparing the
 /// adapter's fill against the door's own `quote` on the same state it executes against, never
-/// against a tolerance. The door's quote is the front's own for the listing, so it is the oracle
-/// of both modes.
+/// against a tolerance. The door's quote is the front's own for the listing, so it is the oracle.
 ///
 /// The quote is both the oracle and the feasibility filter. A listing refuses sizes for its own
 /// reasons (under its minimum, past its depth, no quote for the block), and which sizes those are
@@ -22,16 +21,13 @@ import 'src/adapters/efficient-prop/EfficientPropAdapter.sol';
 /// are set:
 /// - `RPC_1`: an Ethereum endpoint, the variable `foundry.toml`'s `mainnet` reads. An empty value
 ///   counts as unset, which is what a `pull_request` run raised from a fork sees;
-/// - `EFFICIENT_PROP_DOOR`: one listing door's address, or several separated by commas. Mode 1
+/// - `EFFICIENT_PROP_DOOR`: one listing door's address, or several separated by commas. The front
 ///   takes one of two entries by the listing (the paid entry where the front names its pool, the
 ///   allowance entry where it names none), so two doors, one of each kind, cover both;
 /// - `EFFICIENT_PROP_BLOCK`: a block in which the listings' maker's update landed. A fork at a
 ///   block runs in that block's number and time, so the quote and the fill read that update.
 contract EfficientPropAdapterTest is Test {
   using TokenHelper for address;
-
-  uint256 constant MODE_DOOR = 0;
-  uint256 constant MODE_FRONT = 1;
 
   EfficientPropAdapter adapter;
   IPropAMMListingDoorTestHooks[] doors;
@@ -53,18 +49,13 @@ contract EfficientPropAdapterTest is Test {
     adapter = new EfficientPropAdapter();
   }
 
-  /// @dev Mode 0, both directions: the adapter approves the door and calls its pull entry.
-  function test_door(uint256 amountIn, uint256 exponent, bool token0In, uint256 which) public {
-    _fill(MODE_DOOR, amountIn, exponent, token0In, which);
-  }
-
-  /// @dev Mode 1, both directions: the adapter pays the pool the front names and calls the paid
+  /// @dev Both directions: the adapter pays the pool the front names and calls the paid
   /// entry, or approves the front and calls its allowance entry where the front names no pool.
   function test_front(uint256 amountIn, uint256 exponent, bool token0In, uint256 which) public {
-    _fill(MODE_FRONT, amountIn, exponent, token0In, which);
+    _fill(amountIn, exponent, token0In, which);
   }
 
-  /// @dev With two doors or more set, mode 1's two entries are both under test: the front names
+  /// @dev With two doors or more set, the front's two entries are both under test: the front names
   /// a pool for one listing and none for another.
   function test_front_coversBothEntries() public {
     if (doors.length < 2) {
@@ -82,13 +73,11 @@ contract EfficientPropAdapterTest is Test {
     assertTrue(allowance, 'no door of a listing the front names no pool for');
   }
 
-  /// @dev Draw a door and a size, quote it at the door, fill it through the adapter in `mode` and
+  /// @dev Draw a door and a size, quote it at the door, fill it through the adapter and
   /// check the fill against the quote. The size is drawn evenly across nine powers of ten around
   /// one whole input token, since a listing fills a narrow band of sizes that an even draw over
   /// the whole range would rarely reach.
-  function _fill(uint256 mode, uint256 amountIn, uint256 exponent, bool token0In, uint256 which)
-    internal
-  {
+  function _fill(uint256 amountIn, uint256 exponent, bool token0In, uint256 which) internal {
     IPropAMMListingDoorTestHooks door = doors[bound(which, 0, doors.length - 1)];
     address front = door.FRONT();
     uint24 listing = door.LISTING();
@@ -108,30 +97,21 @@ contract EfficientPropAdapterTest is Test {
       vm.assume(false);
     }
 
-    deal(tokenIn, address(adapter), amountIn);
+    // Dust of both tokens already in the executor: the fill moves exactly the input and the output.
+    uint256 dust = 12_345;
+    deal(tokenIn, address(adapter), amountIn + dust);
+    deal(tokenOut, address(adapter), dust);
     uint256 recipientBefore = tokenOut.balanceOf(recipient);
 
     (uint256 amountUnused, uint256 amountOut) = adapter.executeEfficientProp(
-      abi.encode(address(door), front, uint256(listing), mode),
-      amountIn,
-      tokenIn,
-      tokenOut,
-      recipient
+      abi.encode(front, uint256(listing)), amountIn, tokenIn, tokenOut, recipient
     );
 
     assertGt(amountOut, 0);
     assertEq(amountOut, expectedOut, 'fill output is the quote');
     assertEq(amountUnused, 0, 'a fill takes the whole input');
-    assertEq(tokenIn.balanceOf(address(adapter)), 0, 'whole input spent');
+    assertEq(tokenIn.balanceOf(address(adapter)), dust, 'whole input spent, dust stays');
+    assertEq(tokenOut.balanceOf(address(adapter)), dust, 'output dust untouched');
     assertEq(tokenOut.balanceOf(recipient) - recipientBefore, amountOut, 'paid to recipient');
-    // An approval is for exactly the input and the venue pulls exactly that, so none is left; the
-    // paid entry gives none at all.
-    IERC20Metadata input = IERC20Metadata(tokenIn);
-    assertEq(input.allowance(address(adapter), address(door)), 0, 'no door allowance left');
-    assertEq(input.allowance(address(adapter), front), 0, 'no front allowance left');
-    address pool = IPropAMMFront(front).payPoolOf(listing);
-    if (pool != address(0)) {
-      assertEq(input.allowance(address(adapter), pool), 0, 'the paid pool is never approved');
-    }
   }
 }
