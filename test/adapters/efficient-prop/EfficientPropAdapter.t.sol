@@ -57,7 +57,8 @@ interface IUsdFeedTestViews {
 
 /// @notice Fork test of the adapter against Ethereum's front, one fuzzed test over both
 ///         directions of two listings: 2 (wstETH/USDC, filled from the pool's custody) and 1
-///         (wstETH/WETH, a credit listing). The adapter fills both through `swapSender`.
+///         (wstETH/WETH, a credit listing). The adapter fills the custody listing through the paid entry
+///         and the credit listing through `swapSender`.
 ///
 /// Ethereum's front is a builder build: a listing fills only in a block in which its maker's
 /// update landed. The test lands that update itself, in the forked block, as the maker and the
@@ -145,6 +146,15 @@ contract EfficientPropAdapterTest is Test {
       }
     }
     assertTrue(creditFilled, 'a known size fills the credit listing in some direction');
+  }
+
+  /// @dev Both entries of the adapter are exercised at the forked block: the custody listing's
+  ///      `payPoolOf` names its pool (the paid entry) and the credit listing's names none (the
+  ///      allowance entry, `swapSender`).
+  function test_front_bothEntries() public view {
+    IPropAMMFront front = IPropAMMFront(address(FRONT));
+    assertTrue(front.payPoolOf(CUSTODY) != address(0), 'custody: paid entry');
+    assertEq(front.payPoolOf(CREDIT), address(0), 'credit: allowance entry');
   }
 
   /// @dev Quote `amountIn` at the front, fill it through the adapter with dust of both tokens
