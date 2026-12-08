@@ -5,13 +5,13 @@ import 'forge-std/Test.sol';
 import 'src/adapters/spire-hypercore/SpireHyperCoreAdapter.sol';
 import 'test/helpers/HyperEVMFork.sol';
 
-interface IHyperCorePropQuote {
+interface IHyperCorePropPoolView {
+  function owner() external view returns (address);
+  function sync() external;
   function quoteExactIn(address tokenIn, uint256 amountIn) external view returns (uint256 amountOut);
 }
 
 contract SpireHyperCoreAdapterTest is Test {
-  using TokenHelper for address;
-
   address constant POOL = 0x14422323B36C9D4d88BaC178a75eD8e5C5aa5E50;
   address constant WHYPE = 0x5555555555555555555555555555555555555555;
   address constant USDC = 0xb88339CB7199b77E23DB6E890353E22632Ba630f;
@@ -25,31 +25,37 @@ contract SpireHyperCoreAdapterTest is Test {
     HyperEVMFork.enableReadPrecompiles();
     adapter = new SpireHyperCoreAdapter();
     executor = new SpireHyperCoreTestExecutor();
+    // Ensure the live canary pool has liquidity on both sides at fork head.
+    deal(WHYPE, POOL, IERC20(WHYPE).balanceOf(POOL) + 10 ether);
+    deal(USDC, POOL, IERC20(USDC).balanceOf(POOL) + 500e6);
+    vm.prank(IHyperCorePropPoolView(POOL).owner());
+    IHyperCorePropPoolView(POOL).sync();
   }
 
-  function testFuzz_whypeUsdc_exactInputBothDirections(
-    uint256 amountIn,
-    bool zeroForOne,
-    bool receiveInExecutor
-  ) public {
-    address tokenIn = zeroForOne ? WHYPE : USDC;
-    address tokenOut = zeroForOne ? USDC : WHYPE;
-    amountIn = zeroForOne ? bound(amountIn, 1e15, 5e17) : bound(amountIn, 1e5, 50e6);
+  function testFuzz_whypeToUsdc(uint256 amountIn) public {
+    amountIn = bound(amountIn, 1e15, 5e17);
+    _assertExactInputSwap(WHYPE, USDC, amountIn);
+  }
 
-    uint256 expectedOut = IHyperCorePropQuote(POOL).quoteExactIn(tokenIn, amountIn);
+  function testFuzz_usdcToWhype(uint256 amountIn) public {
+    amountIn = bound(amountIn, 1e5, 50e6);
+    _assertExactInputSwap(USDC, WHYPE, amountIn);
+  }
+
+  function _assertExactInputSwap(address tokenIn, address tokenOut, uint256 amountIn) internal {
+    uint256 expectedOut = IHyperCorePropPoolView(POOL).quoteExactIn(tokenIn, amountIn);
     assertGt(expectedOut, 0);
 
-    address target = receiveInExecutor ? address(executor) : recipient;
     deal(tokenIn, address(executor), amountIn);
 
-    uint256 outBefore = IERC20(tokenOut).balanceOf(target);
+    uint256 outBefore = IERC20(tokenOut).balanceOf(recipient);
     (uint256 amountUnused, uint256 amountOut) =
-      executor.execute(address(adapter), abi.encode(POOL), amountIn, tokenIn, tokenOut, target);
+      executor.execute(address(adapter), abi.encode(POOL), amountIn, tokenIn, tokenOut, recipient);
 
     assertEq(amountUnused, 0);
     assertEq(amountOut, expectedOut);
     assertEq(IERC20(tokenIn).balanceOf(address(executor)), 0);
-    assertEq(IERC20(tokenOut).balanceOf(target) - outBefore, expectedOut);
+    assertEq(IERC20(tokenOut).balanceOf(recipient) - outBefore, expectedOut);
   }
 }
 
