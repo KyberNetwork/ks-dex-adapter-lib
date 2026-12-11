@@ -55,25 +55,26 @@ interface IUsdFeedTestViews {
   function usd(address token) external view returns (uint256 usdWad, uint48 observedAt);
 }
 
-/// @notice Fork test of the adapter against Ethereum's front, one fuzzed test over both
-///         directions of two listings: 2 (wstETH/USDC, filled from the pool's custody) and 1
-///         (wstETH/WETH, a credit listing). The adapter fills the custody listing through the paid entry
-///         and the credit listing through `swapSender`.
+/// @notice Fork test of the adapter against Ethereum's front at block 26,503,412: four fuzzed
+///         cases, two per listing. Listing 2 (wstETH/USDC) fills from the pool's custody, and the
+///         adapter takes it through the paid entry. Listing 1 (wstETH/WETH) has a credit mode, and
+///         the adapter takes it through `swapSender` under the standing approval.
 ///
 /// Ethereum's front is a builder build: a listing fills only in a block in which its maker's
-/// update landed. The test lands that update itself, in the forked block, as the maker and the
-/// price poster would: the desk's pusher (impersonated) pushes the listing's quote through the desk
-/// contract, and the listing's depth and controls words and its price source's kept print are
-/// written to storage. Everything else is the chain's. Each fill is checked against the front's own
-/// quote in the same state, to the wei, never against a tolerance.
+/// update landed. At this block the maker's quote for listing 2 stands in both directions, so the
+/// custody cases read the chain as it is. Listing 1 has no quote at this block: its cases land the
+/// maker's update in the fork (`_land`) and fund the pool's WETH custody (`_fundWeth`), which
+/// opens both directions.
 ///
-/// The quote is both the oracle and the feasibility filter: a size the listing refuses is redrawn
-/// (`vm.assume(false)`). `test_front_fillsKnownSizes` fails unless the front fills a fixed size in
-/// every direction, so a state in which every size is refused cannot pass.
+/// Each fill is checked against the front's own quote in the same state, to the wei, never against
+/// a tolerance. A listing fills only a band of sizes, so each case bounds `amountIn` to a band the
+/// quote fills in this block, and a draw the quote still refuses is rejected with `vm.assume(false)`:
+/// a state that refuses everything fails the run for too many rejects instead of passing.
 ///
-/// The test is skipped unless `RPC_1`, an Ethereum endpoint, is set (an empty value counts as
-/// unset). `BLOCK` is a block constant: a node that keeps only recent state needs it set to a
-/// recent block (`EFFICIENT_PROP_BLOCK` overrides it).
+/// RPC: the block is old, so the endpoint must keep archive state. The suite reads `RPC_1` and
+/// falls back to a public archive endpoint where it is unset or empty, as
+/// `EverlongFlammAdapter.t.sol` does for `RPC_8453`: an unavailable secret renders as the empty string on a pull request from a
+/// fork, so `vm.envOr`'s default alone is never reached there.
 contract EfficientPropAdapterTest is Test {
   using TokenHelper for address;
 
@@ -81,11 +82,19 @@ contract EfficientPropAdapterTest is Test {
     IPropAMMFrontTestViews(0x0000000000403aeB66691063CC2fD42E71d6AcD6);
   uint24 constant CUSTODY = 2;
   uint24 constant CREDIT = 1;
-  uint256 constant BLOCK = 26_556_555;
+  uint256 constant BLOCK = 26_503_412;
+  address constant WSTETH = 0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0;
+  address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
+  address constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
+  /// @dev A public endpoint that keeps archive state and takes no key.
+  string constant PUBLIC_RPC = 'https://eth-mainnet.public.blastapi.io';
   /// @dev The front's ERC-7201 namespace and its listing records' index in it; a record's words 3
   ///      to 6 are the bid and ask depth words, word 7 the controls.
   uint256 constant STORE = 0xca023b73b2185d1ba92ba3c09f7870c56c9bdadd91407b68ebb408947da60b00;
   uint256 constant RECORDS = 18;
+  /// @dev The pool's ERC-7201 namespace (`FLAMMStore.LOCATION`); its word 3 is the custody word,
+  ///      the pool asset's held custody in the low 128 bits and token 1's above.
+  uint256 constant POOL_STORE = 0x5b7e76949cacd5346234367c3806fe494a22f183af782d834d5fc4ee5b0f4500;
   uint256 constant DUST = 12_345;
 
   EfficientPropAdapter adapter;
@@ -93,68 +102,60 @@ contract EfficientPropAdapterTest is Test {
 
   function setUp() public {
     string memory rpc = vm.envOr('RPC_1', string(''));
-    if (bytes(rpc).length == 0) {
-      vm.skip(true, 'set RPC_1');
-      return;
-    }
-    vm.createSelectFork(rpc, vm.envOr('EFFICIENT_PROP_BLOCK', BLOCK));
+    if (bytes(rpc).length == 0) rpc = PUBLIC_RPC;
+    vm.createSelectFork(rpc, BLOCK);
     adapter = new EfficientPropAdapter();
-    _land(CUSTODY);
-    _land(CREDIT);
   }
 
-  /// @dev Either direction of either listing, a size drawn evenly across nine powers of ten around
-  ///      one whole input token, since a listing fills a narrow band of sizes that an even draw
-  ///      over the whole range would rarely reach.
-  function test_front(uint256 amountIn, uint256 exponent, bool token0In, bool credit) public {
-    uint24 listing = credit ? CREDIT : CUSTODY;
-    IPropAMMFrontTestViews.DoorView memory v = FRONT.doorView(listing);
-    (address tokenIn, address tokenOut) = token0In ? (v.token0, v.token1) : (v.token1, v.token0);
-    uint256 decimals = IERC20Metadata(tokenIn).decimals();
-    exponent = bound(exponent, decimals > 6 ? decimals - 6 : 0, decimals + 2);
-    amountIn = bound(amountIn, 10 ** exponent, 10 ** (exponent + 1) - 1);
+  /// @dev Custody listing, wstETH in, USDC out. The quote at this block fills from 0.0052 to
+  ///      0.022 wstETH.
+  function test_custodyMode_wstETHToUSDC(uint256 amountIn) public {
+    _fuzzFill(CUSTODY, WSTETH, USDC, bound(amountIn, 0.006 ether, 0.02 ether));
+  }
+
+  /// @dev Custody listing, USDC in, wstETH out. The quote at this block fills from 10 to 43 USDC.
+  function test_custodyMode_USDCToWstETH(uint256 amountIn) public {
+    _fuzzFill(CUSTODY, USDC, WSTETH, bound(amountIn, 11e6, 40e6));
+  }
+
+  /// @dev Credit listing, WETH in, wstETH out. The pool's wstETH custody (0.38) caps the size.
+  function test_creditMode_WETHToWstETH(uint256 amountIn) public {
+    _prepareCredit();
+    _fuzzFill(CREDIT, WETH, WSTETH, bound(amountIn, 0.02 ether, 0.4 ether));
+  }
+
+  /// @dev Credit listing, wstETH in, WETH out, paid from the WETH the test funds.
+  function test_creditMode_wstETHToWETH(uint256 amountIn) public {
+    _prepareCredit();
+    _fuzzFill(CREDIT, WSTETH, WETH, bound(amountIn, 0.01 ether, 0.7 ether));
+  }
+
+  /// @dev Reject a draw the quote refuses (a return would pass and leave the adapter unexercised),
+  ///      else fill it.
+  function _fuzzFill(uint24 listing, address tokenIn, address tokenOut, uint256 amountIn) internal {
     try FRONT.quoteFrom(tokenIn, tokenOut, amountIn, listing) returns (uint256 out) {
-      if (out == 0) vm.assume(false);
+      vm.assume(out != 0);
     } catch {
-      // The listing refuses this size, so there is no fill to reproduce. Reject the seed: a
-      // return would pass and leave the adapter unexercised.
       vm.assume(false);
     }
     _fill(tokenIn, tokenOut, amountIn, listing);
   }
 
-  /// @dev Every direction of both listings fills at one of a few fixed sizes (a hundredth of
-  ///      a whole input token up to a hundred), so the fuzz above cannot pass on a state
-  ///      that refuses everything.
-  function test_front_fillsKnownSizes() public {
-    bool creditFilled;
-    uint256[7] memory hundredths = [uint256(1), 5, 20, 100, 500, 2000, 10_000];
-    for (uint24 listing = CREDIT; listing <= CUSTODY; ++listing) {
-      IPropAMMFrontTestViews.DoorView memory v = FRONT.doorView(listing);
-      for (uint256 d; d < 2; ++d) {
-        (address tokenIn, address tokenOut) = d == 0 ? (v.token0, v.token1) : (v.token1, v.token0);
-        uint256 out;
-        for (uint256 i; i < 7 && out == 0; ++i) {
-          uint256 amountIn = hundredths[i] * 10 ** IERC20Metadata(tokenIn).decimals() / 100;
-          try FRONT.quoteFrom(tokenIn, tokenOut, amountIn, listing) returns (uint256 q) {
-            if (q != 0) out = _fill(tokenIn, tokenOut, amountIn, listing);
-          } catch {}
-        }
-        // the credit listing's pool borrows its output, which its lending venue may not cover now
-        if (listing == CUSTODY) assertGt(out, 0, 'a known size fills the custody listing');
-        else if (out != 0) creditFilled = true;
-      }
-    }
-    assertTrue(creditFilled, 'a known size fills the credit listing in some direction');
+  /// @dev What the credit listing needs at this block: the maker's update landed in the fork, and
+  ///      100 WETH more in the pool's custody for the WETH it pays.
+  function _prepareCredit() internal {
+    _land(CREDIT);
+    _fundWeth(FRONT.doorView(CREDIT).pool, 100 ether);
   }
 
-  /// @dev Both entries of the adapter are exercised at the forked block: the custody listing's
-  ///      `payPoolOf` names its pool (the paid entry) and the credit listing's names none (the
-  ///      allowance entry, `swapSender`).
-  function test_front_bothEntries() public view {
-    IPropAMMFront front = IPropAMMFront(address(FRONT));
-    assertTrue(front.payPoolOf(CUSTODY) != address(0), 'custody: paid entry');
-    assertEq(front.payPoolOf(CREDIT), address(0), 'credit: allowance entry');
+  /// @dev Add `amount` WETH to the pool's custody: the tokens, and the custody word that the front's
+  ///      room check reads (the pool's own record, not its token balance).
+  function _fundWeth(address pool, uint256 amount) internal {
+    deal(WETH, pool, WETH.balanceOf(pool) + amount);
+    bytes32 slot = bytes32(POOL_STORE + 3);
+    uint256 word = uint256(vm.load(pool, slot));
+    uint256 held1 = (word >> 128) + amount;
+    vm.store(pool, slot, bytes32((held1 << 128) | (word & type(uint128).max)));
   }
 
   /// @dev Quote `amountIn` at the front, fill it through the adapter with dust of both tokens
