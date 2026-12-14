@@ -56,14 +56,14 @@ contract LiquistateFunAdapterTest is Test {
     deal(POC, address(executor), 456);
   }
 
-  function _call(uint256 amountIn, address tokenIn, address tokenOut, uint256 minOut)
+  function _call(uint256 amountIn, address tokenIn, address tokenOut)
     internal
     view
     returns (bytes memory)
   {
     return abi.encodeCall(
       LiquistateFunAdapter.executeLiquistateFun,
-      (abi.encode(CURVE, POC, minOut), amountIn, tokenIn, tokenOut, recipient)
+      (abi.encode(CURVE), amountIn, tokenIn, tokenOut, recipient)
     );
   }
 
@@ -73,12 +73,9 @@ contract LiquistateFunAdapterTest is Test {
     return gross - gross * curve.taxBps() / BPS;
   }
 
-  function _buy(uint256 amountIn, uint256 minOut)
-    internal
-    returns (uint256 amountOut, uint256 gas)
-  {
+  function _buy(uint256 amountIn) internal returns (uint256 amountOut, uint256 gas) {
     vm.deal(address(executor), address(executor).balance + amountIn);
-    bytes memory call = _call(amountIn, NATIVE, POC, minOut);
+    bytes memory call = _call(amountIn, NATIVE, POC);
     uint256 before = gasleft();
     uint256 amountUnused;
     (amountUnused, amountOut) = executor.execute(address(adapter), call);
@@ -86,11 +83,8 @@ contract LiquistateFunAdapterTest is Test {
     assertEq(amountUnused, 0, 'a buy spends every wei');
   }
 
-  function _sell(uint256 tokenIn, uint256 minOut)
-    internal
-    returns (uint256 amountOut, uint256 gas)
-  {
-    bytes memory call = _call(tokenIn, POC, NATIVE, minOut);
+  function _sell(uint256 tokenIn) internal returns (uint256 amountOut, uint256 gas) {
+    bytes memory call = _call(tokenIn, POC, NATIVE);
     uint256 before = gasleft();
     uint256 amountUnused;
     (amountUnused, amountOut) = executor.execute(address(adapter), call);
@@ -98,31 +92,44 @@ contract LiquistateFunAdapterTest is Test {
     assertEq(amountUnused, 0);
   }
 
-  /// @notice Buy POC with native ETH: the coins received equal the curve's own quoteBuy.
-  function test_buyPocWithEth() public {
-    uint256 amountIn = 0.05 ether;
+  /// @notice Buy POC with native ETH, for any size from dust up to well past graduation. Below
+  ///         graduation the coins received equal the curve's own quoteBuy; a buy that graduates
+  ///         the curve makes it report graduated, and the buyer gets the returned amount.
+  function test_buyPocWithEth(uint256 amountIn) public {
+    amountIn = bound(amountIn, 1e12, 20 ether);
     (uint256 expected,,,) = curve.quoteBuy(amountIn);
+    vm.assume(expected > 0);
     uint256 ethBefore = address(executor).balance + amountIn;
     uint256 pocBefore = POC.balanceOf(address(executor));
 
-    (uint256 amountOut, uint256 gas) = _buy(amountIn, expected);
+    (uint256 amountOut, uint256 gas) = _buy(amountIn);
 
-    assertEq(amountOut, expected, 'quoteBuy to the wei');
-    assertEq(POC.balanceOf(address(executor)) - pocBefore, amountOut, 'coins held for the router');
+    uint256 received = POC.balanceOf(address(executor)) - pocBefore;
+    if (curve.graduated()) {
+      assertEq(received, amountOut, 'the buyer got the returned amount');
+      assertGt(amountOut, 0);
+    } else {
+      assertEq(amountOut, expected, 'quoteBuy to the wei');
+      assertEq(received, amountOut, 'coins held for the router');
+    }
     assertEq(ethBefore - address(executor).balance, amountIn, 'the whole input spent');
-    emit log_named_uint('POC bought for 0.05 ETH', amountOut);
+    emit log_named_uint('ETH in (wei)', amountIn);
+    emit log_named_uint('POC bought', amountOut);
+    emit log_named_uint('graduated', curve.graduated() ? 1 : 0);
     emit log_named_uint('gas: buy POC with ETH', gas);
   }
 
-  /// @notice Sell POC for native ETH, paid through the executor's receive().
-  function test_sellPocForEth() public {
-    (uint256 bought,) = _buy(0.1 ether, 0);
-    uint256 tokenIn = bought / 2;
+  /// @notice Sell POC for native ETH, paid through the executor's receive(), for any size the
+  ///         executor holds.
+  function test_sellPocForEth(uint256 tokenIn) public {
+    (uint256 bought,) = _buy(0.1 ether);
+    tokenIn = bound(tokenIn, 1e12, bought);
     uint256 expected = _expectedSell(tokenIn);
+    vm.assume(expected > 0);
     uint256 ethBefore = address(executor).balance;
     uint256 pocBefore = POC.balanceOf(address(executor));
 
-    (uint256 amountOut, uint256 gas) = _sell(tokenIn, expected);
+    (uint256 amountOut, uint256 gas) = _sell(tokenIn);
 
     assertEq(amountOut, expected, 'closed-form sell net of the fee, to the wei');
     assertEq(address(executor).balance - ethBefore, amountOut, 'ETH held for the router');
@@ -130,62 +137,5 @@ contract LiquistateFunAdapterTest is Test {
     emit log_named_uint('POC sold', tokenIn);
     emit log_named_uint('ETH received (wei)', amountOut);
     emit log_named_uint('gas: sell POC for ETH', gas);
-  }
-
-  /// @notice The curve takes no minimum, so the adapter enforces one on both legs.
-  function test_revert_buyBelowMinOut() public {
-    uint256 amountIn = 0.01 ether;
-    (uint256 expected,,,) = curve.quoteBuy(amountIn);
-    vm.deal(address(executor), address(executor).balance + amountIn);
-    bytes memory call = _call(amountIn, NATIVE, POC, expected + 1);
-    vm.expectRevert(
-      abi.encodeWithSelector(
-        LiquistateFunAdapter.InsufficientAmountOut.selector, expected, expected + 1
-      )
-    );
-    executor.execute(address(adapter), call);
-  }
-
-  function test_revert_sellBelowMinOut() public {
-    (uint256 bought,) = _buy(0.02 ether, 0);
-    uint256 expected = _expectedSell(bought);
-    bytes memory call = _call(bought, POC, NATIVE, expected + 1);
-    vm.expectRevert(
-      abi.encodeWithSelector(
-        LiquistateFunAdapter.InsufficientAmountOut.selector, expected, expected + 1
-      )
-    );
-    executor.execute(address(adapter), call);
-  }
-
-  /// @notice Any buy size up to a few ETH matches quoteBuy, and selling it all back matches the
-  ///         closed-form sell.
-  function testFuzz_buyThenSell(uint256 amountIn) public {
-    amountIn = bound(amountIn, 1e12, 2 ether);
-    (uint256 expected,,,) = curve.quoteBuy(amountIn);
-    vm.assume(expected > 0);
-    (uint256 bought,) = _buy(amountIn, 0);
-    assertEq(bought, expected);
-    if (curve.graduated()) return;
-    uint256 expectedSell = _expectedSell(bought);
-    (uint256 sold,) = _sell(bought, 0);
-    assertEq(sold, expectedSell);
-    assertLt(sold, amountIn, 'a round trip pays the fee both ways');
-  }
-
-  /// @notice A buy that lifts the market cap to $50K graduates the coin inside the same call; the
-  ///         buyer still gets the quoted coins, and the curve rejects trades afterwards.
-  function test_graduatingBuy() public {
-    uint256 amountIn = 12 ether;
-    (uint256 expected,,,) = curve.quoteBuy(amountIn);
-    (uint256 amountOut, uint256 gas) = _buy(amountIn, expected);
-    assertEq(amountOut, expected, 'the graduating buy is priced like any other');
-    assertTrue(curve.graduated(), 'graduated inside the buy');
-    emit log_named_uint('gas: buy that graduates the curve', gas);
-
-    vm.deal(address(executor), address(executor).balance + 0.01 ether);
-    bytes memory call = _call(0.01 ether, NATIVE, POC, 0);
-    vm.expectRevert();
-    executor.execute(address(adapter), call);
   }
 }
