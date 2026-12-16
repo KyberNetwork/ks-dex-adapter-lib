@@ -23,6 +23,7 @@ env:
   RPC_5000: ${{ secrets.RPC_5000 }}
   RPC_143: ${{ secrets.RPC_143 }}
   RPC_999: ${{ secrets.RPC_999 }}
+  RPC_4663: ${{ secrets.RPC_4663 }}
   RPC_5042: ${{ secrets.RPC_5042 }}
   ARC_TESTS: test/adapters/*/*.Arc*.t.sol
 
