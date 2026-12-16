@@ -2,10 +2,9 @@
 // Copyright (c) 2026 Everlong Labs Limited
 pragma solidity ^0.8.0;
 
-import 'forge-std/Test.sol';
-
 import './IFLAMMTestHooks.sol';
 import 'src/adapters/everlong-flamm/EverlongFlammAdapter.sol';
+import 'test/adapters/base/AdapterTestBase.sol';
 
 /// @notice Fork tests against the live Base FLAMM pool (cbBTC 8d pool asset / USDC 6d loan
 /// asset 0): one test per kind, each comparing the adapter's fill against the pool's own
@@ -15,7 +14,7 @@ import 'src/adapters/everlong-flamm/EverlongFlammAdapter.sol';
 /// own reasons — dust, the price band, the notional cap, gate room — and which sizes those are
 /// is the pool's business, not the adapter's, so a fuzzed size the preview refuses is skipped
 /// rather than asserted on.
-contract EverlongFlammAdapterTest is Test {
+contract EverlongFlammAdapterTest is AdapterTestBase {
   using TokenHelper for address;
 
   address constant POOL = 0xc0fdCB1799cCc2CEBaA1fe247157b0dF33D57572;
@@ -31,19 +30,11 @@ contract EverlongFlammAdapterTest is Test {
   uint256 constant PINNED_BLOCK = 51_313_000;
 
   EverlongFlammAdapter adapter;
-  address recipient = makeAddr('recipient');
 
-  /// @dev This suite reads `RPC_8453` itself, with the public endpoint as a default, rather
-  /// than `foundry.toml`'s `base_mainnet` alias, which resolves to the same variable but has
-  /// no default. An empty value counts as unset: `test.yml` declares `RPC_8453` from a secret
-  /// at workflow level, and GitHub renders an unavailable secret as the empty string on a
-  /// `pull_request` run raised from a fork, so `envOr`'s default alone is never reached there.
-  /// The pinned block is served by the public endpoint; a reviewer holding an archive endpoint
-  /// should set `RPC_8453` to it, which is what CI does in the upstream repository.
+  /// @dev The pinned block is served by the public endpoint; a reviewer holding an archive
+  /// endpoint should set `RPC_8453` to it, which is what CI does in the upstream repository.
   function setUp() public {
-    string memory rpc = vm.envOr('RPC_8453', string(''));
-    if (bytes(rpc).length == 0) rpc = 'https://mainnet.base.org';
-    vm.createSelectFork(rpc, PINNED_BLOCK);
+    _fork(8453, 'https://mainnet.base.org', PINNED_BLOCK);
     adapter = new EverlongFlammAdapter();
   }
 
@@ -115,22 +106,23 @@ contract EverlongFlammAdapterTest is Test {
     assertEq(amountIn - amountUnused, expectedUsed, 'lever-down remainder is the preview');
   }
 
-  /// @dev Fund the adapter, run the hop, and check the three post-conditions every kind shares:
-  /// the output lands on the recipient, the unused input stays in this frame for the executor
-  /// to sweep, and the pool paid something.
+  /// @dev Runs the hop through the executor, which checks that the output lands on the
+  /// recipient and the unused input stays in the executor for it to sweep, and that the pool paid
+  /// something.
   function _execute(uint256 kind, uint256 amountIn, address tokenIn, address tokenOut)
     internal
     returns (uint256 amountUnused, uint256 amountOut)
   {
-    deal(tokenIn, address(adapter), amountIn);
-    uint256 recipientBefore = tokenOut.balanceOf(recipient);
-
-    (amountUnused, amountOut) =
-      adapter.executeEverlongFlamm(abi.encode(POOL, kind), amountIn, tokenIn, tokenOut, recipient);
-
+    (amountUnused, amountOut) = _swap(
+      address(adapter),
+      EverlongFlammAdapter.executeEverlongFlamm.selector,
+      abi.encode(POOL, kind),
+      amountIn,
+      tokenIn,
+      tokenOut,
+      alice
+    );
     assertGt(amountOut, 0);
-    assertEq(tokenIn.balanceOf(address(adapter)), amountUnused, 'unused input stays in adapter');
-    assertEq(tokenOut.balanceOf(recipient) - recipientBefore, amountOut, 'paid to recipient');
   }
 
   /// @dev At the pinned block the leverage venue is paused and the standing spread post has

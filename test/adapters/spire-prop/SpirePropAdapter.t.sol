@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.0;
 
-import 'forge-std/Test.sol';
 import 'src/adapters/spire-prop/SpirePropAdapter.sol';
+import 'test/adapters/base/AdapterTestBase.sol';
 
 interface ISpireCurveView {
   struct Side {
@@ -25,7 +25,7 @@ interface ISpireCurveView {
   function pair(address base) external view returns (Pair memory);
 }
 
-contract SpirePropAdapterTest is Test {
+contract SpirePropAdapterTest is AdapterTestBase {
   using TokenHelper for address;
   address constant ENTRYPOINT = 0x98c1D9E102Eb2806D902b13186BDc7892aC4fFBa;
   address constant CURVE = 0x604d9b9eB1e1571C78661a6C1088427EC9c8c6E5;
@@ -34,10 +34,9 @@ contract SpirePropAdapterTest is Test {
   address constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
   uint256 constant FORK_BLOCK = 50_979_793;
   SpirePropAdapter adapter;
-  address recipient = makeAddr('recipient');
 
   function setUp() public {
-    vm.createSelectFork('base_mainnet', FORK_BLOCK);
+    _fork(8453, 'https://mainnet.base.org', FORK_BLOCK);
     adapter = new SpirePropAdapter();
   }
 
@@ -50,16 +49,20 @@ contract SpirePropAdapterTest is Test {
     assertGt(expected, 0);
     uint256 custodyIn = tokenIn.balanceOf(CUSTODY);
     uint256 custodyOut = tokenOut.balanceOf(CUSTODY);
-    uint256 recipientBefore = tokenOut.balanceOf(recipient);
     uint64 fillSeq = ISpireCurveView(CURVE).pair(WETH).fillSeq;
-    deal(tokenIn, address(adapter), amountIn);
-    (uint256 unused, uint256 amountOut) =
-      adapter.executeSpireProp(abi.encode(ENTRYPOINT, WETH), amountIn, tokenIn, tokenOut, recipient);
+    (uint256 unused, uint256 amountOut) = _swap(
+      address(adapter),
+      SpirePropAdapter.executeSpireProp.selector,
+      abi.encode(ENTRYPOINT, WETH),
+      amountIn,
+      tokenIn,
+      tokenOut,
+      alice
+    );
     assertEq(unused, 0);
     assertEq(amountOut, expected);
-    assertEq(tokenIn.balanceOf(address(adapter)), 0);
-    assertEq(IERC20(tokenIn).allowance(address(adapter), ENTRYPOINT), 0);
-    assertEq(tokenOut.balanceOf(recipient) - recipientBefore, expected);
+    assertEq(tokenOut.balanceOf(alice), amountOut, 'paid to the recipient');
+    assertEq(IERC20(tokenIn).allowance(address(executor), ENTRYPOINT), 0);
     assertEq(tokenIn.balanceOf(CUSTODY), custodyIn + amountIn);
     assertEq(tokenOut.balanceOf(CUSTODY), custodyOut - expected);
     assertEq(ISpireCurveView(CURVE).pair(WETH).fillSeq, fillSeq + 1);

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.0;
 
-import 'forge-std/Test.sol';
-
 import 'src/adapters/lunya-fun/LunyaFunAdapter.sol';
+import 'test/adapters/base/AdapterTestBase.sol';
 
 /// @dev Forks the Lunya launchpad on Arc mainnet and checks every buy and sell the adapter executes
 ///      against the launch's own quoteBuy and quoteSell at the same state.
@@ -11,7 +10,7 @@ import 'src/adapters/lunya-fun/LunyaFunAdapter.sol';
 ///      Arc's USDC moves through native-coin system contracts that upstream Foundry does not run, so
 ///      these tests need Arc Foundry: FOUNDRY_PROFILE=arc arc-forge test --match-path <this file>.
 ///      CI picks them out by the .Arc*.t.sol name
-contract LunyaFunAdapterTest is Test {
+contract LunyaFunAdapterTest is AdapterTestBase {
   using TokenHelper for address;
 
   // Arc's USDC is the native coin behind an ERC-20 interface: its 6-decimal balance is the account's
@@ -24,18 +23,11 @@ contract LunyaFunAdapterTest is Test {
 
   uint256 constant FORK_BLOCK_NUMBER = 28_066_000;
 
-  // Balances the executor already holds (dust, or earlier hops' output), which a swap must not count
-  uint256 constant USDC_DUST = 1_234_567;
-  uint256 constant TOKEN_DUST = 1e18;
-
   LunyaFunAdapter adapter;
-  LunyaFunTestExecutor executor;
-  address recipient = makeAddr('recipient');
 
   function setUp() public {
-    vm.createSelectFork('arc_mainnet', FORK_BLOCK_NUMBER);
+    _fork(5042, 'https://rpc.mainnet.arc.io', FORK_BLOCK_NUMBER);
     adapter = new LunyaFunAdapter();
-    executor = new LunyaFunTestExecutor();
 
     vm.label(LAUNCH, 'Lunya Launch');
     vm.label(LAUNCH_TOKEN, 'Lunya Launch Token');
@@ -47,7 +39,7 @@ contract LunyaFunAdapterTest is Test {
     amountIn = bound(amountIn, 10_000, 50_000e6);
     (uint256 tokensOut,, uint256 refund) = ILunyaLaunch(LAUNCH).quoteBuy(amountIn);
 
-    (uint256 amountUnused, uint256 amountOut) = _swap(false, USDC, LAUNCH_TOKEN, amountIn);
+    (uint256 amountUnused, uint256 amountOut) = _trade(false, USDC, LAUNCH_TOKEN, amountIn);
 
     assertEq(amountOut, tokensOut);
     assertGt(amountOut, 0);
@@ -62,60 +54,38 @@ contract LunyaFunAdapterTest is Test {
     tokensIn = bound(tokensIn, 1e21, 1e25);
     (uint256 quoteOut,) = ILunyaLaunch(LAUNCH).quoteSell(tokensIn);
 
-    (uint256 amountUnused, uint256 amountOut) = _swap(true, LAUNCH_TOKEN, USDC, tokensIn);
+    (uint256 amountUnused, uint256 amountOut) = _trade(true, LAUNCH_TOKEN, USDC, tokensIn);
 
     assertEq(amountOut, quoteOut);
     assertGt(amountOut, 0);
     assertEq(amountUnused, 0);
   }
 
-  /// @dev Funds the executor with amountIn on top of dust of both tokens, swaps through it, and
-  ///      checks every balance change against the amounts the adapter reports
-  function _swap(bool isSell, address tokenIn, address tokenOut, uint256 amountIn)
+  /// @dev Swaps through the executor, which checks every balance change against the amounts the
+  ///      adapter reports
+  function _trade(bool isSell, address tokenIn, address tokenOut, uint256 amountIn)
     internal
     returns (uint256 amountUnused, uint256 amountOut)
   {
-    _fund(USDC, USDC_DUST + (tokenIn == USDC ? amountIn : 0));
-    _fund(LAUNCH_TOKEN, TOKEN_DUST + (tokenIn == LAUNCH_TOKEN ? amountIn : 0));
-
-    uint256 executorInBefore = tokenIn.balanceOf(address(executor));
-    uint256 executorOutBefore = tokenOut.balanceOf(address(executor));
-    uint256 recipientOutBefore = tokenOut.balanceOf(recipient);
-
     bytes memory data = abi.encode(uint256(uint160(LAUNCH)) | (isSell ? 1 << 160 : 0));
-    (amountUnused, amountOut) = abi.decode(
-      executor.run(
-        address(adapter),
-        abi.encodeCall(
-          LunyaFunAdapter.executeLunyaFun, (data, amountIn, tokenIn, tokenOut, recipient)
-        )
-      ),
-      (uint256, uint256)
+    (amountUnused, amountOut) = _swap(
+      address(adapter),
+      LunyaFunAdapter.executeLunyaFun.selector,
+      data,
+      amountIn,
+      tokenIn,
+      tokenOut,
+      alice
     );
-
-    assertEq(executorInBefore - tokenIn.balanceOf(address(executor)), amountIn - amountUnused);
-    assertEq(tokenOut.balanceOf(address(executor)), executorOutBefore);
-    assertEq(tokenOut.balanceOf(recipient) - recipientOutBefore, amountOut);
+    assertEq(tokenOut.balanceOf(alice), amountOut, 'paid to the recipient');
   }
 
-  function _fund(address token, uint256 amount) internal {
+  /// @dev Arc's USDC balance is the account's native balance with 12 more decimals
+  function _fund(address token, address account, uint256 amount) internal override {
     if (token == USDC) {
-      vm.deal(address(executor), amount * 1e12);
+      vm.deal(account, account.balance + amount * 1e12);
     } else {
-      deal(token, address(executor), amount);
+      super._fund(token, account, amount);
     }
-  }
-}
-
-/// @dev Delegatecalls the adapter, as the KyberSwap executor does
-contract LunyaFunTestExecutor {
-  function run(address adapter, bytes calldata data) external returns (bytes memory) {
-    (bool ok, bytes memory result) = adapter.delegatecall(data);
-    if (!ok) {
-      assembly ('memory-safe') {
-        revert(add(result, 32), mload(result))
-      }
-    }
-    return result;
   }
 }

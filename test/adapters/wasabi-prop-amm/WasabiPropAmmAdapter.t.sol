@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.0;
 
-import 'forge-std/Test.sol';
-
 import 'src/adapters/wasabi-prop-amm/WasabiPropAmmAdapter.sol';
+import 'test/adapters/base/AdapterTestBase.sol';
 
 interface ITestPropPoolFactory {
   function getPropPool(address token) external view returns (address);
@@ -27,7 +26,7 @@ interface ITestPriceOracle {
   function getUSDPrice(address token) external view returns (PriceData memory);
 }
 
-contract WasabiPropAmmAdapterTest is Test {
+contract WasabiPropAmmAdapterTest is AdapterTestBase {
   using TokenHelper for address;
   WasabiPropAmmAdapter adapter;
 
@@ -36,23 +35,21 @@ contract WasabiPropAmmAdapterTest is Test {
   address constant BASE_USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
   uint64 constant AUTHORIZED_SWAPPER_ROLE = 100;
 
-  address pool;
-  address recipient = makeAddr('recipient');
+  uint256 constant BLOCK_NUMBER = 42_026_331;
 
-  string RPC_URL = 'https://mainnet.base.org';
-  uint256 BLOCK_NUMBER = 42_026_331;
+  address pool;
 
   function setUp() public {
-    vm.createSelectFork('base_mainnet', BLOCK_NUMBER);
+    _fork(8453, 'https://mainnet.base.org', BLOCK_NUMBER);
 
     adapter = new WasabiPropAmmAdapter();
     pool = ITestPropPoolFactory(FACTORY).getPropPool(BASE_WETH);
 
-    // Mock factory's checkRole to allow the adapter to swap
+    // Grant the swapper role to the executor, which is the pool's caller under delegatecall
     vm.mockCall(
       FACTORY,
       abi.encodeWithSelector(
-        ITestPropPoolFactory.checkRole.selector, AUTHORIZED_SWAPPER_ROLE, address(adapter)
+        ITestPropPoolFactory.checkRole.selector, AUTHORIZED_SWAPPER_ROLE, address(executor)
       ),
       bytes('')
     );
@@ -81,17 +78,18 @@ contract WasabiPropAmmAdapterTest is Test {
       amountIn = bound(amountIn, 1e6, 3000e6);
     }
 
-    deal(tokenIn, address(adapter), amountIn);
-
-    bytes memory data = abi.encode(pool);
-    (uint256 amountUnused, uint256 amountOut) =
-      adapter.executeWasabiPropAmm(data, amountIn, tokenIn, tokenOut, recipient);
+    (uint256 amountUnused, uint256 amountOut) = _swap(
+      address(adapter),
+      WasabiPropAmmAdapter.executeWasabiPropAmm.selector,
+      abi.encode(pool),
+      amountIn,
+      tokenIn,
+      tokenOut,
+      alice
+    );
 
     assertEq(amountUnused, 0);
     assertGt(amountOut, 0);
-    // ERC20 output stays in adapter
-    assertEq(amountOut, tokenOut.balanceOf(address(adapter)));
-    // Input token fully consumed
-    assertEq(tokenIn.balanceOf(address(adapter)), 0);
+    assertEq(tokenOut.balanceOf(alice), 0, 'the pool pays its caller, so the output stays');
   }
 }

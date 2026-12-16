@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.0;
 
-import 'forge-std/Test.sol';
-
 import 'src/adapters/slyng-fun/SlyngFunAdapter.sol';
+import 'test/adapters/base/AdapterTestBase.sol';
 
 /// @notice The launchpad's views and token creation, which only the tests use
 interface ISlyngLaunchpadTestHooks {
@@ -36,33 +35,13 @@ interface ISlyngLaunchpadTestHooks {
   ) external payable returns (address token);
 }
 
-/// @notice Stands in for KyberSwap's executor, which delegatecalls the adapter: the launchpad
-///         trades with the executor, and ETH paid out on a sell lands in the executor's receive().
-contract MockExecutor {
-  function execute(address adapter, bytes calldata call)
-    external
-    returns (uint256 amountUnused, uint256 amountOut)
-  {
-    (bool ok, bytes memory ret) = adapter.delegatecall(call);
-    if (!ok) {
-      assembly ('memory-safe') {
-        revert(add(ret, 32), mload(ret))
-      }
-    }
-    (amountUnused, amountOut) = abi.decode(ret, (uint256, uint256));
-  }
-
-  receive() external payable {}
-}
-
 /// @notice Fork tests against Slyng's live launchpad on Robinhood Chain mainnet. SLYNG, the
 ///         launchpad's own coin, is priced in native ETH and still on its curve; an ERC-20-quoted
 ///         curve, priced in USDG, is opened inside the test.
-contract SlyngFunAdapterTest is Test {
+contract SlyngFunAdapterTest is AdapterTestBase {
   using TokenHelper for address;
 
   SlyngFunAdapter adapter;
-  MockExecutor executor;
   address coin;
 
   address constant LAUNCHPAD = 0xCe0ABC33eC4264377045Ae17F9B887DB33Cc95B4;
@@ -75,12 +54,10 @@ contract SlyngFunAdapterTest is Test {
 
   ISlyngLaunchpadTestHooks constant LP = ISlyngLaunchpadTestHooks(LAUNCHPAD);
 
-  address recipient = makeAddr('recipient');
-
   function setUp() public {
-    vm.createSelectFork('robinhood_mainnet', FORK_BLOCK_NUMBER);
+    // The chain's own public endpoint keeps no historical state, so the public one is dRPC's
+    _fork(4663, 'https://robinhood.drpc.org', FORK_BLOCK_NUMBER);
     adapter = new SlyngFunAdapter();
-    executor = new MockExecutor();
 
     // Create a new ERC-20-quoted coin for case erc20
     coin = _createErc20Coin();
@@ -93,18 +70,18 @@ contract SlyngFunAdapterTest is Test {
     amountIn = bound(amountIn, 0.001 ether, 10 ether);
     uint256 expected = _expectedBuy(SLYNG, amountIn);
 
-    uint256 amountOut = _swap(true, NATIVE, SLYNG, amountIn);
+    uint256 amountOut = _trade(true, NATIVE, SLYNG, amountIn);
 
     assertEq(amountOut, expected, 'quoteToTokens net of the fee');
   }
 
   /// @notice Sells SLYNG for native ETH, which the launchpad pays into the executor's receive()
   function test_sellWithNative(uint256 tokensIn) public {
-    uint256 bought = _swap(true, NATIVE, SLYNG, 1 ether);
+    uint256 bought = _trade(true, NATIVE, SLYNG, 1 ether);
     tokensIn = bound(tokensIn, bought / 1000, bought);
     uint256 expected = _expectedSell(SLYNG, tokensIn);
 
-    uint256 amountOut = _swap(false, SLYNG, NATIVE, tokensIn);
+    uint256 amountOut = _trade(false, SLYNG, NATIVE, tokensIn);
 
     assertEq(amountOut, expected, 'tokensToQuote net of the fee');
   }
@@ -114,18 +91,18 @@ contract SlyngFunAdapterTest is Test {
     amountIn = bound(amountIn, 1e6, 10_000e6); // 1 to 10,000 USDG, 6 decimals
     uint256 expected = _expectedBuy(coin, amountIn);
 
-    uint256 amountOut = _swap(true, USDG, coin, amountIn);
+    uint256 amountOut = _trade(true, USDG, coin, amountIn);
 
     assertEq(amountOut, expected, 'quoteToTokens net of the fee');
   }
 
   /// @notice Sells a USDG-quoted coin, paid back in USDG
   function test_sellWithERC20(uint256 tokensIn) public {
-    uint256 bought = _swap(true, USDG, coin, 100e6);
+    uint256 bought = _trade(true, USDG, coin, 100e6);
     tokensIn = bound(tokensIn, bought / 1000, bought);
     uint256 expected = _expectedSell(coin, tokensIn);
 
-    uint256 amountOut = _swap(false, coin, USDG, tokensIn);
+    uint256 amountOut = _trade(false, coin, USDG, tokensIn);
 
     assertEq(amountOut, expected, 'tokensToQuote net of the fee');
   }
@@ -137,30 +114,27 @@ contract SlyngFunAdapterTest is Test {
     vm.warp(block.timestamp + 31);
   }
 
-  /// @dev Tops the executor up with amountIn on top of dust of both tokens, swaps through it, and
-  ///      checks its balance changes against what the adapter reports. Both legs pay msg.sender,
-  ///      so the output stays in the executor and the recipient gets nothing.
-  function _swap(bool isBuy, address tokenIn, address tokenOut, uint256 amountIn)
+  /// @dev Swaps through the executor, which checks its balance changes against what the adapter
+  ///      reports. Both legs pay msg.sender, so the output stays in the executor and the recipient
+  ///      gets nothing.
+  function _trade(bool isBuy, address tokenIn, address tokenOut, uint256 amountIn)
     internal
     returns (uint256 amountOut)
   {
-    _fund(tokenIn, _balance(tokenIn) + amountIn + 1234);
-    _fund(tokenOut, _balance(tokenOut) + 5678);
-    uint256 inBefore = _balance(tokenIn);
-    uint256 outBefore = _balance(tokenOut);
-
     bytes memory data = abi.encode(uint256(uint160(LAUNCHPAD)) | (isBuy ? 1 << 160 : 0));
     uint256 amountUnused;
-    (amountUnused, amountOut) = executor.execute(
+    (amountUnused, amountOut) = _swap(
       address(adapter),
-      abi.encodeCall(
-        SlyngFunAdapter.executeSlyngFun, (data, amountIn, tokenIn, tokenOut, recipient)
-      )
+      SlyngFunAdapter.executeSlyngFun.selector,
+      data,
+      amountIn,
+      tokenIn,
+      tokenOut,
+      alice
     );
 
     assertEq(amountUnused, 0, 'the launchpad spends every wei');
-    assertEq(inBefore - _balance(tokenIn), amountIn, 'the whole input is taken');
-    assertEq(_balance(tokenOut) - outBefore, amountOut, 'output held for the router');
+    assertEq(tokenOut.balanceOf(alice), 0, 'output held for the router');
     assertGt(amountOut, 0);
   }
 
@@ -173,17 +147,5 @@ contract SlyngFunAdapterTest is Test {
     uint256 gross = LP.tokensToQuote(token, tokensIn);
     if (gross > quoteReserve) gross = quoteReserve;
     return gross - gross * LP.TRADE_FEE_BPS() / BPS;
-  }
-
-  function _balance(address token) internal view returns (uint256) {
-    return token.balanceOf(address(executor));
-  }
-
-  function _fund(address token, uint256 balance) internal {
-    if (token.isNative()) {
-      vm.deal(address(executor), balance);
-    } else {
-      deal(token, address(executor), balance);
-    }
   }
 }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.0;
 
-import 'forge-std/Test.sol';
 import 'src/adapters/uscore/USCoreAdapter.sol';
+import 'test/adapters/base/AdapterTestBase.sol';
 import 'test/helpers/HyperEVMFork.sol';
 
 interface IUSCoreQuote {
@@ -12,7 +12,7 @@ interface IUSCoreQuote {
     returns (uint256 amountOut, uint256 fee, uint8 status);
 }
 
-contract USCoreAdapterTest is Test {
+contract USCoreAdapterTest is AdapterTestBase {
   using TokenHelper for address;
 
   struct Balances {
@@ -28,14 +28,11 @@ contract USCoreAdapterTest is Test {
   address constant WHYPE = 0x5555555555555555555555555555555555555555;
 
   USCoreAdapter adapter;
-  USCoreTestExecutor executor;
-  address recipient = makeAddr('recipient');
 
   function setUp() public {
-    vm.createSelectFork('hyperevm_mainnet');
+    _fork(999, 'https://rpc.hyperliquid.xyz/evm');
     HyperEVMFork.enableReadPrecompiles();
     adapter = new USCoreAdapter();
-    executor = new USCoreTestExecutor();
     (,, uint8 usdcStatus) = IUSCoreQuote(USDC_POOL).quoteExactIn(USDC, 1e6);
     (,, uint8 usdtStatus) = IUSCoreQuote(USDT_POOL).quoteExactIn(USDT, 1e6);
     assertEq(usdcStatus, 0);
@@ -43,23 +40,19 @@ contract USCoreAdapterTest is Test {
   }
 
   function test_USDCToWHYPE() public {
-    _fundAndSwap(USDC_POOL, USDC, WHYPE, 1e6, recipient, bytes32(uint256(1)), block.timestamp + 300);
+    _fundAndSwap(USDC_POOL, USDC, WHYPE, 1e6, alice, bytes32(uint256(1)), block.timestamp + 300);
   }
 
   function test_WHYPEToUSDC() public {
-    _fundAndSwap(
-      USDC_POOL, WHYPE, USDC, 1e16, recipient, bytes32(uint256(1)), block.timestamp + 300
-    );
+    _fundAndSwap(USDC_POOL, WHYPE, USDC, 1e16, alice, bytes32(uint256(1)), block.timestamp + 300);
   }
 
   function test_USDTToWHYPE() public {
-    _fundAndSwap(USDT_POOL, USDT, WHYPE, 1e6, recipient, bytes32(uint256(1)), block.timestamp + 300);
+    _fundAndSwap(USDT_POOL, USDT, WHYPE, 1e6, alice, bytes32(uint256(1)), block.timestamp + 300);
   }
 
   function test_WHYPEToUSDT() public {
-    _fundAndSwap(
-      USDT_POOL, WHYPE, USDT, 1e16, recipient, bytes32(uint256(1)), block.timestamp + 300
-    );
+    _fundAndSwap(USDT_POOL, WHYPE, USDT, 1e16, alice, bytes32(uint256(1)), block.timestamp + 300);
   }
 
   function test_ExecutorRecipientBothDirections() public {
@@ -78,10 +71,10 @@ contract USCoreAdapterTest is Test {
   }
 
   function test_ZeroRefCodeAndDeadlineBoundary() public {
-    _fundAndSwap(USDC_POOL, USDC, WHYPE, 1e6, recipient, bytes32(0), block.timestamp);
-    _fundAndSwap(USDC_POOL, WHYPE, USDC, 1e16, recipient, bytes32(0), block.timestamp);
-    _fundAndSwap(USDT_POOL, USDT, WHYPE, 1e6, recipient, bytes32(0), block.timestamp);
-    _fundAndSwap(USDT_POOL, WHYPE, USDT, 1e16, recipient, bytes32(0), block.timestamp);
+    _fundAndSwap(USDC_POOL, USDC, WHYPE, 1e6, alice, bytes32(0), block.timestamp);
+    _fundAndSwap(USDC_POOL, WHYPE, USDC, 1e16, alice, bytes32(0), block.timestamp);
+    _fundAndSwap(USDT_POOL, USDT, WHYPE, 1e6, alice, bytes32(0), block.timestamp);
+    _fundAndSwap(USDT_POOL, WHYPE, USDT, 1e16, alice, bytes32(0), block.timestamp);
   }
 
   function testFuzz_ExactInputWithDust(
@@ -101,7 +94,7 @@ contract USCoreAdapterTest is Test {
       tokenIn,
       tokenOut,
       amountIn,
-      receiveInExecutor ? address(executor) : recipient,
+      receiveInExecutor ? address(executor) : alice,
       refCode,
       block.timestamp + 300
     );
@@ -110,10 +103,10 @@ contract USCoreAdapterTest is Test {
   function test_PreexistingAllowance() public {
     vm.prank(address(executor));
     USDC.forceApprove(USDC_POOL, 3);
-    _fundAndSwap(USDC_POOL, USDC, WHYPE, 1e6, recipient, bytes32(0), block.timestamp + 300);
+    _fundAndSwap(USDC_POOL, USDC, WHYPE, 1e6, alice, bytes32(0), block.timestamp + 300);
     vm.prank(address(executor));
     USDT.forceApprove(USDT_POOL, 3);
-    _fundAndSwap(USDT_POOL, USDT, WHYPE, 1e6, recipient, bytes32(0), block.timestamp + 300);
+    _fundAndSwap(USDT_POOL, USDT, WHYPE, 1e6, alice, bytes32(0), block.timestamp + 300);
   }
 
   function test_ExpiredRollsBackApprovalAndFunds() public {
@@ -130,23 +123,18 @@ contract USCoreAdapterTest is Test {
     uint256 inputBefore = USDC.balanceOf(address(executor));
     uint256 intermediateBefore = WHYPE.balanceOf(address(executor));
     uint256 outputBefore = USDT.balanceOf(address(executor));
-    uint256 receivedBefore = USDT.balanceOf(recipient);
+    uint256 receivedBefore = USDT.balanceOf(alice);
     uint256 deadline = block.timestamp + 300;
     bytes32 refCode = bytes32(uint256(1));
 
     uint256 intermediate =
       _assertSwap(USDC_POOL, USDC, WHYPE, 1e6, address(executor), refCode, deadline);
-    uint256 amountOut =
-      _assertSwap(USDT_POOL, WHYPE, USDT, intermediate, recipient, refCode, deadline);
+    uint256 amountOut = _assertSwap(USDT_POOL, WHYPE, USDT, intermediate, alice, refCode, deadline);
 
     assertEq(inputBefore - USDC.balanceOf(address(executor)), 1e6);
     assertEq(WHYPE.balanceOf(address(executor)), intermediateBefore);
     assertEq(USDT.balanceOf(address(executor)), outputBefore);
-    assertEq(USDT.balanceOf(recipient) - receivedBefore, amountOut);
-  }
-
-  function _fund(address token, uint256 amount) internal {
-    deal(token, address(executor), token.balanceOf(address(executor)) + amount);
+    assertEq(USDT.balanceOf(alice) - receivedBefore, amountOut);
   }
 
   function _fundAndSwap(
@@ -161,7 +149,7 @@ contract USCoreAdapterTest is Test {
     _fund(tokenIn, amountIn + 17);
     _fund(tokenOut, 29);
     if (to != address(executor)) {
-      deal(tokenOut, to, tokenOut.balanceOf(to) + 31);
+      _fund(tokenOut, to, 31);
     }
     _assertSwap(pool, tokenIn, tokenOut, amountIn, to, refCode, deadline);
   }
@@ -191,15 +179,14 @@ contract USCoreAdapterTest is Test {
       abi.encodeCall(IUSCorePool.swapExactIn, (tokenIn, amountIn, 1, to, deadline, refCode)),
       1
     );
-    bytes memory result = executor.run(
+    uint256 amountUnused;
+    (amountUnused, amountOut) = _execute(
       address(adapter),
       abi.encodeCall(
         USCoreAdapter.executeUSCore,
         (abi.encode(pool, deadline, refCode), amountIn, tokenIn, tokenOut, to)
       )
     );
-    uint256 amountUnused;
-    (amountUnused, amountOut) = abi.decode(result, (uint256, uint256));
 
     assertEq(amountUnused, 0);
     assertEq(amountOut, expected);
@@ -221,33 +208,21 @@ contract USCoreAdapterTest is Test {
     tokenIn.forceApprove(pool, 3);
     uint256 inputBefore = tokenIn.balanceOf(address(executor));
     uint256 outputBefore = tokenOut.balanceOf(address(executor));
-    uint256 receivedBefore = tokenOut.balanceOf(recipient);
+    uint256 receivedBefore = tokenOut.balanceOf(alice);
     uint256 allowanceBefore = IERC20(tokenIn).allowance(address(executor), pool);
 
     vm.expectRevert(bytes4(keccak256('Expired()')));
-    executor.run(
+    _execute(
       address(adapter),
       abi.encodeCall(
         USCoreAdapter.executeUSCore,
-        (abi.encode(pool, block.timestamp - 1, bytes32(0)), amountIn, tokenIn, tokenOut, recipient)
+        (abi.encode(pool, block.timestamp - 1, bytes32(0)), amountIn, tokenIn, tokenOut, alice)
       )
     );
 
     assertEq(tokenIn.balanceOf(address(executor)), inputBefore);
     assertEq(tokenOut.balanceOf(address(executor)), outputBefore);
-    assertEq(tokenOut.balanceOf(recipient), receivedBefore);
+    assertEq(tokenOut.balanceOf(alice), receivedBefore);
     assertEq(IERC20(tokenIn).allowance(address(executor), pool), allowanceBefore);
-  }
-}
-
-contract USCoreTestExecutor {
-  function run(address adapter, bytes calldata data) external returns (bytes memory) {
-    (bool ok, bytes memory result) = adapter.delegatecall(data);
-    if (!ok) {
-      assembly ('memory-safe') {
-        revert(add(result, 32), mload(result))
-      }
-    }
-    return result;
   }
 }
