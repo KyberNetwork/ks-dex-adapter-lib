@@ -22,6 +22,10 @@ forge test -vvv                                                 # CI test job, n
   `osaka`; `ffi` and `dynamic_test_linking` are on. Fuzz runs default to 32.
 - `forge fmt` uses `line_length = 100`, `tab_width = 2`, single quotes, thousands separators in
   number literals and sorted imports. Run it before every commit: CI fails on any diff.
+- Arc fork tests need Arc Foundry (`FOUNDRY_PROFILE=arc arc-forge test --match-path <file>`):
+  upstream Foundry does not run Arc's native-coin system contracts, so USDC transfers revert.
+  Name them `<Dex>Adapter.Arc*.t.sol`: CI's `ARC_TESTS` glob runs those in the `arc` job and
+  skips them in the main one. Fund Arc USDC with `vm.deal` (18-decimal native balance).
 - Fork tests read `RPC_<chainId>` from `.env` through the aliases in `foundry.toml` (`mainnet`,
   `base_mainnet`, `hyperevm_mainnet`, ...). A new chain needs an alias there; also add it to
   `multichain_config.toml`, which lists the same endpoints by chain id.

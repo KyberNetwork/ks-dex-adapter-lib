@@ -9,6 +9,9 @@ dynamic_test_linking = true
 ffi = true
 evm_version = 'osaka'
 
+[profile.arc]
+network = "arc"
+
 [fuzz]
 runs = 32
 
@@ -44,3 +47,4 @@ monad_testnet = "${RPC_10143}"
 megaeth_mainnet = "${RPC_4326}"
 rise_mainnet = "${RPC_4153}"
 robinhood_mainnet = "${RPC_4663}"
+arc_mainnet = "${RPC_5042}"
