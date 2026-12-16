@@ -4,8 +4,6 @@ pragma solidity ^0.8.0;
 /// @notice The parts of a Lunya launch the adapter and its tests use. A launch sells its own token
 ///         against a quote token along a bonding curve, and pulls both legs with transferFrom.
 interface ILunyaLaunch {
-  function token() external view returns (address);
-
   function buy(uint256 amountIn, uint256 minTokensOut, uint256 deadline, address recipient)
     external
     returns (uint256 tokensOut);
