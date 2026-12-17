@@ -15,9 +15,11 @@ forge test -vvv                                                 # CI test job, n
 ```
 
 - CI installs the latest stable Foundry and runs `forge fmt --check`, `forge build --sizes` and
-  `forge test -vvv` with `FOUNDRY_PROFILE=ci`. A fork test against a chain whose `RPC_<chainId>`
-  secret is not set in `.github/workflows/test.yml` fails in CI; add the secret to the workflow
-  `env` with the test.
+  `forge test -vvv` with `FOUNDRY_PROFILE=ci`. A pull request from a fork, and a fork's own CI,
+  get no repository secrets: GitHub renders each `RPC_<chainId>` as the empty string, so every
+  fork test must name a public RPC that serves its pinned block (see Tests). Upstream CI sets
+  the `RPC_<chainId>` secrets in `.github/workflows/test.yml`, which take precedence; add one there
+  for a new chain.
 - The compiler is `^0.8.0` resolved by Foundry, with `via_ir`, 44,444,444 optimizer runs and EVM
   `osaka`; `ffi` and `dynamic_test_linking` are on. Fuzz runs default to 32.
 - `forge fmt` uses `line_length = 100`, `tab_width = 2`, single quotes, thousands separators in
@@ -25,10 +27,14 @@ forge test -vvv                                                 # CI test job, n
 - Arc fork tests need Arc Foundry (`FOUNDRY_PROFILE=arc arc-forge test --match-path <file>`):
   upstream Foundry does not run Arc's native-coin system contracts, so USDC transfers revert.
   Name them `<Dex>Adapter.Arc*.t.sol`: CI's `ARC_TESTS` glob runs those in the `arc` job and
-  skips them in the main one. Fund Arc USDC with `vm.deal` (18-decimal native balance).
-- Fork tests read `RPC_<chainId>` from `.env` through the aliases in `foundry.toml` (`mainnet`,
-  `base_mainnet`, `hyperevm_mainnet`, ...). A new chain needs an alias there; also add it to
-  `multichain_config.toml`, which lists the same endpoints by chain id.
+  skips them in the main one. Arc USDC is the 18-decimal native balance, which `deal` cannot set:
+  override `_fund` as `LunyaFunAdapter.Arc.t.sol` does.
+- Fork tests read `RPC_<chainId>` from `.env` (Foundry loads it) and fall back to the public RPC
+  the test names when it is unset or empty. Check a fallback the way CI without secrets runs it:
+  `RPC_<chainId>= forge test --no-storage-caching --match-path 'test/adapters/<dex>/*'`
+  (`--no-storage-caching` stops Foundry from serving the pinned block from its local cache).
+- `foundry.toml` aliases (`mainnet`, `base_mainnet`, ...) and `multichain_config.toml` list the
+  same `RPC_<chainId>` endpoints for scripts and `cast`. A new chain needs an entry in both.
 
 ## Layout
 
@@ -40,7 +46,8 @@ forge test -vvv                                                 # CI test job, n
 | `src/libraries/TokenHelper.sol` | Transfers, approvals and balances for native and ERC-20 tokens |
 | `src/libraries/CalldataDecoder.sol` | Reads the adapter's `data` without `abi.decode` |
 | `test/adapters/<dex>/<Dex>Adapter.t.sol` | Fork tests for the adapter |
-| `test/helpers/` | Helpers shared by several tests (`HyperEVMFork` for HyperEVM read precompiles) |
+| `test/adapters/base/AdapterTestBase.sol` | Base for adapter tests: fork, `MockExecutor`, funding, swap checks |
+| `test/helpers/` | Other helpers shared by several tests (`HyperEVMFork` for HyperEVM read precompiles) |
 
 `src/adapters/uniswap-v2` and `src/adapters/uniswap-v3` are the reference adapters the README
 points partners to.
@@ -104,8 +111,8 @@ The executor already handles the following, so an adapter must not add them:
 5. **Don't repeat the DEX's own checks.** No custom errors for "wrong pair", "unsupported token"
    or "not this curve" when the DEX already reverts on that input.
 6. **No `receive()` in the adapter.** Under delegatecall, native tokens from the DEX reach the
-   executor's own `receive()`. If a test needs one, it is calling the adapter directly; use a
-   delegatecall harness instead (see Tests).
+   executor's own `receive()`. If a test needs one, it is calling the adapter directly; run it
+   through `AdapterTestBase`'s `MockExecutor` instead (see Tests).
 7. **Interact with the pool, not a router**, when the DEX allows it. Implement any swap callback
    in the adapter.
 8. **Use the libraries.** `TokenHelper` (`safeTransfer`, `forceApprove`, `balanceOf`,
@@ -129,14 +136,27 @@ more. Don't add defensive checks, events, owners, pausing or upgradeability.
 
 ## Tests
 
+- Test contracts inherit `AdapterTestBase` (`test/adapters/base/AdapterTestBase.sol`), which provides:
+  - `_fork(chainId, publicRpc, blockNumber)`: forks `RPC_<chainId>`, or `publicRpc` when that is
+    unset or empty, and deploys a fresh `executor` on the fork. Use `_deployExecutor()` instead in
+    a test without a fork.
+  - `executor`, a `MockExecutor` that delegatecalls the adapter as the KyberSwap executor does, has
+    a `receive()`, and forwards the DEX's swap callback to the adapter of the hop in flight.
+  - `alice`, `bob` and `charlie` as senders and recipients.
+  - `_fund(token, amount)` / `_fund(token, account, amount)`, which add native or ERC-20 balance,
+    and `_balance(token)`, the executor's balance.
+  - `_swap(adapter, entryPoint, data, amountIn, tokenIn, tokenOut, recipient)`, which puts
+    `amountIn` plus `DUST` of `tokenIn` and `DUST` of `tokenOut` in the executor, runs the hop, and
+    checks that the executor gave up exactly `amountIn - amountUnused` and that `amountOut` reached
+    the recipient, or stayed in the executor for a DEX that pays only its caller. `_execute`
+    runs a hop without funding or checks, for reverts and custom setups.
 - Each adapter has fork tests in `test/adapters/<dex>/` against the live pools, pinned to a block
-  with `vm.createSelectFork('<alias>', BLOCK_NUMBER)` so results are reproducible.
-- Compare `amountOut` with the DEX's own quote function or preview at the same state, and check
-  the recipient's balance change equals the returned `amountOut`.
-- Before the swap, put dust of `tokenIn` and `tokenOut` in the contract holding the funds, so the
-  test doesn't depend on a zero balance, and assert balance changes rather than absolute balances.
-- Run the adapter through a delegatecall harness, as `USCoreTestExecutor` in
-  `test/adapters/uscore/USCoreAdapter.t.sol` does, and check balances on the harness.
+  with `_fork` so results are reproducible. The public RPC must serve state at that block: an
+  archive endpoint, or one of the chain's that keeps enough history (`cast code <pool> --block <n>
+  --rpc-url <url>` tells), and one that survives the suite's request rate. Don't put an API key in
+  the URL.
+- Compare `amountOut` with the DEX's own quote function or preview at the same state; `_swap`
+  already checks the balance changes against the returned amounts.
 - Cover every direction, every `kind` or venue the adapter supports, and native and ERC-20 input
   and output where the adapter supports them. Fuzz `amountIn` with `bound` to a sensible share of
   pool reserves; reject infeasible seeds with `vm.assume` rather than returning early.

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.0;
 
-import 'forge-std/Test.sol';
-
 import 'src/adapters/machima/MachimaAdapter.sol';
-import 'src/libraries/TokenHelper.sol';
+import 'test/adapters/base/AdapterTestBase.sol';
 
 /// @notice Integration test for MachimaAdapter on Base mainnet fork.
 ///         Tests real swaps through the deployed MachimaAggregatorRouter.
-contract MachimaAdapterTest is Test {
+/// @dev The executor holds exactly amountIn of tokenIn, no dust: the adapter reports the
+///      executor's whole tokenIn balance after the swap as amountUnused, so dust would count.
+contract MachimaAdapterTest is AdapterTestBase {
   using TokenHelper for address;
 
   MachimaAdapter adapter;
@@ -21,10 +21,8 @@ contract MachimaAdapterTest is Test {
   address constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
   address constant XMA = 0xA4985Faeb1e64Ba215282255dBb78ff59C63d7A9;
 
-  address recipient = makeAddr('recipient');
-
   function setUp() public {
-    vm.createSelectFork('base_mainnet');
+    _fork(8453, 'https://mainnet.base.org');
     adapter = new MachimaAdapter();
   }
 
@@ -34,17 +32,17 @@ contract MachimaAdapterTest is Test {
     address tokenIn = WETH;
     address tokenOut = XMA;
 
-    deal(tokenIn, address(adapter), amountIn);
+    _fund(tokenIn, amountIn);
 
     uint256 deadline = block.timestamp + 300;
     bytes memory data = abi.encode(MACHIMA_ROUTER, deadline);
 
     (uint256 amountUnused, uint256 amountOut) =
-      adapter.executeMachima(data, amountIn, tokenIn, tokenOut, recipient);
+      _execute(address(adapter), _call(data, amountIn, tokenIn, tokenOut));
 
     assertGt(amountOut, 0, 'Should receive XMA output');
     assertEq(amountUnused, 0, 'No residual expected for buys');
-    assertGt(tokenOut.balanceOf(address(adapter)), 0, 'Output held in adapter for Kyber');
+    assertEq(_balance(tokenOut), amountOut, 'Output held in the executor for Kyber');
   }
 
   /// @notice Sell XMA for WETH — validates the standard sell path.
@@ -60,12 +58,12 @@ contract MachimaAdapterTest is Test {
     address tokenIn = XMA;
     address tokenOut = WETH;
 
-    deal(tokenIn, address(adapter), xmaAmount);
+    _fund(tokenIn, xmaAmount);
 
     uint256 deadline = block.timestamp + 300;
     bytes memory data = abi.encode(MACHIMA_ROUTER, deadline);
 
-    try adapter.executeMachima(data, xmaAmount, tokenIn, tokenOut, recipient) returns (
+    try executor.execute(address(adapter), _call(data, xmaAmount, tokenIn, tokenOut)) returns (
       uint256 amountUnused, uint256 amountOut
     ) {
       assertGt(amountOut, 0, 'Should receive WETH output');
@@ -84,14 +82,14 @@ contract MachimaAdapterTest is Test {
     address tokenIn = XMA;
     address tokenOut = WETH;
 
-    deal(tokenIn, address(adapter), xmaAmount);
+    _fund(tokenIn, xmaAmount);
 
     uint256 deadline = block.timestamp + 300;
     bytes memory data = abi.encode(MACHIMA_ROUTER, deadline);
 
     // This may revert if the pool doesn't have enough liquidity,
     // or succeed with amountUnused > 0 if floor is hit
-    try adapter.executeMachima(data, xmaAmount, tokenIn, tokenOut, recipient) returns (
+    try executor.execute(address(adapter), _call(data, xmaAmount, tokenIn, tokenOut)) returns (
       uint256 amountUnused, uint256 amountOut
     ) {
       // If it succeeds, either the floor was hit (amountUnused > 0)
@@ -111,13 +109,13 @@ contract MachimaAdapterTest is Test {
     address tokenIn = USDC;
     address tokenOut = XMA;
 
-    deal(tokenIn, address(adapter), amountIn);
+    _fund(tokenIn, amountIn);
 
     uint256 deadline = block.timestamp + 300;
     bytes memory data = abi.encode(MACHIMA_ROUTER, deadline);
 
     vm.expectRevert();
-    adapter.executeMachima(data, amountIn, tokenIn, tokenOut, recipient);
+    _execute(address(adapter), _call(data, amountIn, tokenIn, tokenOut));
   }
 
   /// @notice Expired deadline should revert
@@ -126,13 +124,13 @@ contract MachimaAdapterTest is Test {
     address tokenIn = WETH;
     address tokenOut = XMA;
 
-    deal(tokenIn, address(adapter), amountIn);
+    _fund(tokenIn, amountIn);
 
     uint256 deadline = block.timestamp - 1; // already expired
     bytes memory data = abi.encode(MACHIMA_ROUTER, deadline);
 
     vm.expectRevert();
-    adapter.executeMachima(data, amountIn, tokenIn, tokenOut, recipient);
+    _execute(address(adapter), _call(data, amountIn, tokenIn, tokenOut));
   }
 
   /// @notice Data encoding roundtrip verification
@@ -140,5 +138,13 @@ contract MachimaAdapterTest is Test {
     uint256 deadline = 1_700_000_000;
     bytes memory data = abi.encode(MACHIMA_ROUTER, deadline);
     assertEq(data.length, 64);
+  }
+
+  function _call(bytes memory data, uint256 amountIn, address tokenIn, address tokenOut)
+    internal
+    view
+    returns (bytes memory)
+  {
+    return abi.encodeCall(MachimaAdapter.executeMachima, (data, amountIn, tokenIn, tokenOut, alice));
   }
 }

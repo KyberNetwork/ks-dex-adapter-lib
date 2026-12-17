@@ -7,6 +7,7 @@ import 'src/adapters/ammalgam/AmmalgamAdapter.sol';
 import 'src/adapters/ammalgam/IAmmalgamPair.sol';
 import 'src/adapters/ammalgam/libraries/DepletedAssetUtils.sol';
 import 'src/adapters/ammalgam/libraries/QuadraticSwapFees.sol';
+import 'test/adapters/base/AdapterTestBase.sol';
 
 contract AmmalgamAdapterHarness is AmmalgamAdapter {
   function computeExpectedSwapOutAmount(uint256 amountIn, IAmmalgamPair pair, bool xToY)
@@ -17,7 +18,7 @@ contract AmmalgamAdapterHarness is AmmalgamAdapter {
   }
 }
 
-contract AmmalgamAdapterTest is Test {
+contract AmmalgamAdapterTest is AdapterTestBase {
   using TokenHelper for address;
 
   AmmalgamAdapterHarness adapter;
@@ -27,16 +28,16 @@ contract AmmalgamAdapterTest is Test {
   address constant USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7;
   address constant USDC_WETH = 0x728fD0A966B993fe518B00122D51e494F99aBd6a;
   address constant USDC_USDT = 0xf53D16Bc876212Ae501cCCc1949d73BB55Be4b0E;
+  string constant PUBLIC_RPC = 'https://mainnet.gateway.tenderly.co';
   uint256 constant BLOCK_NUMBER = 25_949_710;
   uint256 constant CHECKPOINT_BLOCK_NUMBER = 26_181_593;
   uint256 constant INTEREST_PERIOD_FOR_SWAP = 1 days - 1;
   uint256 constant LAST_LENDING_TIMESTAMP_SLOT = 17;
 
   address[] pools = [USDC_WETH, USDC_USDT];
-  address recipient = makeAddr('recipient');
 
   function setUp() public {
-    vm.createSelectFork('mainnet', BLOCK_NUMBER);
+    _fork(1, PUBLIC_RPC, BLOCK_NUMBER);
     adapter = new AmmalgamAdapterHarness();
   }
 
@@ -45,7 +46,7 @@ contract AmmalgamAdapterTest is Test {
     bool xToY,
     bool checkpointElapsed
   ) public {
-    vm.createSelectFork('mainnet', CHECKPOINT_BLOCK_NUMBER);
+    _fork(1, PUBLIC_RPC, CHECKPOINT_BLOCK_NUMBER);
     adapter = new AmmalgamAdapterHarness();
 
     IAmmalgamPair pool = IAmmalgamPair(USDC_WETH);
@@ -70,22 +71,22 @@ contract AmmalgamAdapterTest is Test {
     uint256 expectedAmountOut = adapter.computeExpectedSwapOutAmount(amountIn, pool, xToY);
     uint256 checkpointedState = vm.snapshotState();
 
-    uint256 balanceOutBefore = tokenOut.balanceOf(recipient);
-    _swap(pool, tokenIn, amountIn, xToY, expectedAmountOut);
-    assertEq(tokenOut.balanceOf(recipient) - balanceOutBefore, expectedAmountOut);
+    uint256 balanceOutBefore = tokenOut.balanceOf(alice);
+    _swapOnPool(pool, tokenIn, amountIn, xToY, expectedAmountOut);
+    assertEq(tokenOut.balanceOf(alice) - balanceOutBefore, expectedAmountOut);
 
     vm.revertToState(checkpointedState);
-    deal(tokenIn, address(this), amountIn);
+    _fund(tokenIn, address(this), amountIn);
     tokenIn.safeTransfer(address(pool), amountIn);
     bytes memory swapCall = xToY
-      ? abi.encodeCall(IAmmalgamPair.swap, (0, expectedAmountOut + 1, recipient, bytes('')))
-      : abi.encodeCall(IAmmalgamPair.swap, (expectedAmountOut + 1, 0, recipient, bytes('')));
+      ? abi.encodeCall(IAmmalgamPair.swap, (0, expectedAmountOut + 1, alice, bytes('')))
+      : abi.encodeCall(IAmmalgamPair.swap, (expectedAmountOut + 1, 0, alice, bytes('')));
     (bool acceptsTooMuch,) = address(pool).call(swapCall);
     assertFalse(acceptsTooMuch);
   }
 
   function test_executeAmmalgam_readsCheckpointStateAfterDataWasBuilt() public {
-    vm.createSelectFork('mainnet', CHECKPOINT_BLOCK_NUMBER);
+    _fork(1, PUBLIC_RPC, CHECKPOINT_BLOCK_NUMBER);
     adapter = new AmmalgamAdapterHarness();
     IAmmalgamPair pool = IAmmalgamPair(USDC_WETH);
     bytes memory data = abi.encode(address(pool));
@@ -98,11 +99,8 @@ contract AmmalgamAdapterTest is Test {
     assertGe(currentTimestamp - lastLendingTimestamp, INTEREST_PERIOD_FOR_SWAP);
     assertLt(currentTimestamp - lastUpdateTimestamp, INTEREST_PERIOD_FOR_SWAP);
 
-    deal(WETH, address(adapter), amountIn);
-    uint256 balanceOutBefore = USDC.balanceOf(recipient);
-    (, uint256 amountOut) = adapter.executeAmmalgam(data, amountIn, WETH, USDC, recipient);
-
-    assertEq(USDC.balanceOf(recipient) - balanceOutBefore, amountOut);
+    (, uint256 amountOut) = _executeAmmalgam(data, amountIn, WETH, USDC);
+    assertGt(amountOut, 0);
   }
 
   function test_executeAmmalgam_revertsForShortData() public {
@@ -125,13 +123,10 @@ contract AmmalgamAdapterTest is Test {
     uint256 secondAmountIn = reserveY / 1000;
 
     uint256 firstAmountOut = adapter.computeExpectedSwapOutAmount(firstAmountIn, pool, false);
-    _swap(pool, WETH, firstAmountIn, false, firstAmountOut);
+    _swapOnPool(pool, WETH, firstAmountIn, false, firstAmountOut);
 
-    deal(WETH, address(adapter), secondAmountIn);
-    uint256 balanceOutBefore = USDC.balanceOf(recipient);
-    (, uint256 amountOut) = adapter.executeAmmalgam(data, secondAmountIn, WETH, USDC, recipient);
-
-    assertEq(USDC.balanceOf(recipient) - balanceOutBefore, amountOut);
+    (, uint256 amountOut) = _executeAmmalgam(data, secondAmountIn, WETH, USDC);
+    assertGt(amountOut, 0);
   }
 
   function testFuzz_executeAmmalgam_returnsQuotedAmount(
@@ -149,15 +144,27 @@ contract AmmalgamAdapterTest is Test {
     amountIn = bound(amountIn, reserveIn / 10_000, reserveIn / 100);
 
     uint256 expectedAmountOut = adapter.computeExpectedSwapOutAmount(amountIn, pool, xToY);
-    deal(tokenIn, address(adapter), amountIn);
-    uint256 balanceOutBefore = tokenOut.balanceOf(recipient);
     (uint256 amountUnused, uint256 amountOut) =
-      adapter.executeAmmalgam(abi.encode(address(pool)), amountIn, tokenIn, tokenOut, recipient);
+      _executeAmmalgam(abi.encode(address(pool)), amountIn, tokenIn, tokenOut);
 
     assertEq(amountUnused, 0);
     assertEq(amountOut, expectedAmountOut);
-    assertEq(tokenOut.balanceOf(recipient) - balanceOutBefore, amountOut);
-    assertEq(tokenIn.balanceOf(address(adapter)), 0);
+  }
+
+  /// @dev Runs the hop through the executor and checks its balance changes; pays alice
+  function _executeAmmalgam(bytes memory data, uint256 amountIn, address tokenIn, address tokenOut)
+    private
+    returns (uint256 amountUnused, uint256 amountOut)
+  {
+    return _swap(
+      address(adapter),
+      AmmalgamAdapter.executeAmmalgam.selector,
+      data,
+      amountIn,
+      tokenIn,
+      tokenOut,
+      alice
+    );
   }
 
   function _lastLendingTimestamp(IAmmalgamPair pool) private view returns (uint32) {
@@ -167,22 +174,26 @@ contract AmmalgamAdapterTest is Test {
 
   function _expectInvalidData(bytes memory data) private {
     vm.expectRevert(AmmalgamAdapter.InvalidDataLength.selector);
-    adapter.executeAmmalgam(data, 0, WETH, USDC, recipient);
+    _execute(
+      address(adapter),
+      abi.encodeCall(AmmalgamAdapter.executeAmmalgam, (data, 0, WETH, USDC, alice))
+    );
   }
 
-  function _swap(
+  /// @dev Swaps on the pool directly, as another trader would
+  function _swapOnPool(
     IAmmalgamPair pool,
     address tokenIn,
     uint256 amountIn,
     bool xToY,
     uint256 amountOut
   ) private {
-    deal(tokenIn, address(this), amountIn);
+    _fund(tokenIn, address(this), amountIn);
     tokenIn.safeTransfer(address(pool), amountIn);
     if (xToY) {
-      pool.swap(0, amountOut, recipient, '');
+      pool.swap(0, amountOut, alice, '');
     } else {
-      pool.swap(amountOut, 0, recipient, '');
+      pool.swap(amountOut, 0, alice, '');
     }
   }
 
