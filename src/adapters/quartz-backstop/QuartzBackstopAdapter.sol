@@ -19,7 +19,8 @@ contract QuartzBackstopAdapter {
   /// @param amountIn Exact amount of the vault's SHARE token already held by this adapter.
   /// @param tokenIn The vault's SHARE token.
   /// @param recipient Address receiving the vault's asset.
-  /// @return amountUnused SHARE tokens the vault handed back; zero for the deployed sources.
+  /// @return amountUnused Always zero; the vault pulls exactly amountIn (a short transfer reverts)
+  ///         and each deployed source queue takes the whole amount.
   /// @return amountOut Asset paid to recipient.
   function executeQuartzBackstop(
     bytes calldata data,
@@ -29,9 +30,7 @@ contract QuartzBackstopAdapter {
     address recipient
   ) external payable returns (uint256 amountUnused, uint256 amountOut) {
     address vault = data.decodeAddress(0);
-    uint256 balanceBefore = tokenIn.balanceOf(address(this));
     tokenIn.forceApprove(vault, amountIn);
     (, amountOut) = IQuartzBackstopVault(vault).instantExit(amountIn, 1, recipient);
-    amountUnused = amountIn - (balanceBefore - tokenIn.balanceOf(address(this)));
   }
 }
