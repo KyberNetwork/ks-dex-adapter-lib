@@ -15,9 +15,6 @@ interface IFloorAmm {
     bool budgetHit;
   }
 
-  function launchToken(uint256 launchId) external view returns (address);
-  function launchQuote(uint256 launchId) external view returns (address);
-
   /// @notice Exact-in buy; native quote only here (`msg.value == amountIn`, the refund back to msg.sender).
   function buy(
     uint256 launchId,
@@ -40,15 +37,5 @@ interface IFloorAmm {
   ///         `to`; a part below one unit (10^12) goes back to `to`.
   function sellFromBalance(uint256 launchId, uint256 minQuoteOut, address to, uint256 deadline)
     external
-    returns (uint256 quoteOut);
-
-  function quoteBuy(uint256 launchId, uint256 amountIn, address to)
-    external
-    view
-    returns (BuyResult memory r);
-
-  function quoteSell(uint256 launchId, uint256 tokensIn, address to)
-    external
-    view
     returns (uint256 quoteOut);
 }

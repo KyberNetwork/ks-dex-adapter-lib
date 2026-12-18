@@ -20,15 +20,12 @@ contract FloorAmmAdapter {
   using TokenHelper for address;
   using CalldataDecoder for bytes;
 
-  error WrongToken();
-
   /// @dev A launch token's smallest tradable unit (10^-6 of a token at 18 decimals).
   uint256 internal constant TOKEN_UNIT = 1e12;
 
-  /// @param data ABI-encoded: (address floorAmm, uint256 launchId)
+  /// @param data ABI-encoded: (address floorAmm, uint256 launchId, bool isBuy)
   /// @param amountIn Amount of tokenIn, already held by this contract
   /// @param tokenIn The launch's quote (buy) or the launch token (sell)
-  /// @param tokenOut The other side of the launch
   /// @param recipient Receives tokenOut
   /// @return amountUnused The refunded part of a buy's input, or a sell's part below one unit, left in this contract
   /// @return amountOut tokenOut received by `recipient`
@@ -36,49 +33,38 @@ contract FloorAmmAdapter {
     bytes calldata data,
     uint256 amountIn,
     address tokenIn,
-    address tokenOut,
+    address,
     address recipient
   ) external payable returns (uint256 amountUnused, uint256 amountOut) {
-    (address amm, uint256 launchId) = _decodeData(data);
-    address token = IFloorAmm(amm).launchToken(launchId);
-    address quote = IFloorAmm(amm).launchQuote(launchId);
+    (address amm, uint256 launchId, bool isBuy) = _decodeData(data);
 
-    uint256 balanceOutBefore = tokenOut.balanceOf(recipient);
-
-    if (tokenOut == token && _same(tokenIn, quote)) {
-      if (quote == address(0)) {
-        // the refund comes back to this contract as msg.sender (`receive`)
-        amountUnused =
-        IFloorAmm(amm).buy{value: amountIn}(launchId, amountIn, 0, recipient, 0).refund;
+    if (isBuy) {
+      IFloorAmm.BuyResult memory res;
+      if (tokenIn.isNative()) {
+        res = IFloorAmm(amm).buy{value: amountIn}(launchId, amountIn, 0, recipient, 0);
       } else {
         tokenIn.safeTransfer(amm, amountIn);
-        amountUnused =
-        IFloorAmm(amm).buyFromBalance(launchId, 0, recipient, address(this), 0).refund;
+        res = IFloorAmm(amm).buyFromBalance(launchId, 0, recipient, address(this), 0);
       }
-    } else if (tokenIn == token && _same(tokenOut, quote)) {
+      amountUnused = res.refund;
+      amountOut = res.tokensOut;
+    } else {
       amountUnused = amountIn % TOKEN_UNIT;
       uint256 whole = amountIn - amountUnused;
       if (whole != 0) {
         tokenIn.safeTransfer(amm, whole);
-        IFloorAmm(amm).sellFromBalance(launchId, 0, recipient, 0);
+        amountOut = IFloorAmm(amm).sellFromBalance(launchId, 0, recipient, 0);
       }
-    } else {
-      revert WrongToken();
     }
-
-    amountOut = tokenOut.balanceOf(recipient) - balanceOutBefore;
   }
 
-  /// @dev A native-quote buy's refund.
-  receive() external payable {}
-
-  /// @dev `token` names `quote`; the native coin is `address(0)` on FloorAmm.
-  function _same(address token, address quote) internal pure returns (bool) {
-    return quote == address(0) ? token.isNative() : token == quote;
-  }
-
-  function _decodeData(bytes calldata data) internal pure returns (address amm, uint256 launchId) {
+  function _decodeData(bytes calldata data)
+    internal
+    pure
+    returns (address amm, uint256 launchId, bool isBuy)
+  {
     amm = data.decodeAddress(0);
     launchId = data.decodeUint256(1);
+    isBuy = data.decodeBool(2);
   }
 }
