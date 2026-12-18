@@ -2,33 +2,72 @@
 // Copyright (c) 2026 Everlong Labs Limited
 pragma solidity ^0.8.0;
 
+import './IPropAMMFeeDoor.sol';
 import './IPropAMMFront.sol';
-
-import 'openzeppelin-contracts/contracts/interfaces/IERC20.sol';
 
 import '../../libraries/CalldataDecoder.sol';
 import '../../libraries/TokenHelper.sol';
 
 /// @title EfficientPropAdapter
 /// @notice KyberSwap DEX adapter for Efficient PropAMM listings (`efficient-prop`): exact-input
-///         fills of one listing, either direction of its pair.
-/// @dev Fills through the front the listing trades on. The front names the pool to pay for a
-///      listing (`payPoolOf`); where it names none, the listing fills through the front's
-///      allowance entry, `swapSender`, under a standing approval: the adapter approves the front for
-///      the maximum once per token, and again only when the allowance falls under `amountIn`. Every entry fills the whole input or reverts and pays `recipient` directly. The
-///      venue-level minimum output is 1; KyberSwap's routing layer enforces minReturn.
+///         fills of one listing, either direction of its pair, through the listing's fee door
+///         (`swapWithExtraFees`) when named, or directly through the front otherwise.
+/// @dev Two routes, chosen from `data`:
+///      - **Fee door route** (`data` carries a nonzero `feeDoor`): verifies `feeDoor` holds
+///        contract code (`FeeDoorNoCode`) and that its `FRONT()` and `LISTING()` match words 0
+///        and 1 (`FeeDoorMismatch`), approves `feeDoor` for exactly `amountIn` (`forceApprove`),
+///        and calls `IPropAMMFeeDoor(feeDoor).swapWithExtraFees(tokenIn, tokenOut, amountIn,
+///        minAmountOut, block.timestamp, extraFeePpm)`. The door handles both plain listings and
+///        credit listings via pull (`transferFrom`), so this adapter never pushes input ahead of
+///        the call. The door enforces `minAmountOut` on the net output and trims any `extraFeePpm`
+///        above 50,000 ppm (5%), never reverting. Because the door pays the net to `msg.sender`,
+///        the adapter forwards `amountOut` to `recipient` when `recipient != address(this)`.
+///      - **Front route** (`data` is 2 words, or `feeDoor == address(0)`): reads
+///        `doorView(listing)` once for the listing's `creditMode` and `pool`: a listing with a
+///        credit mode fills through the front's allowance entry, `swapSender`, so its input moves
+///        only inside the front's own call and a refusal returns it. A listing with none fills
+///        through the paid entry (`swapExactInPaid`) when `pool != address(0)`, else through
+///        `swapSender`. Both entries enforce `minOut` (word 4 when 5 words are given, defaulting
+///        to 1 when omitted or 0).
+///      The allowance entry is approved for exactly `amountIn`, which it pulls whole, so no
+///      allowance outlives the call. No standing approval: the venue is named by `data`, and this
+///      code runs in the executor's frame, which holds tokens between calls. Every entry fills the
+///      whole input or reverts.
 contract EfficientPropAdapter {
   using TokenHelper for address;
   using CalldataDecoder for bytes;
 
+  /// @notice `data` did not carry 2, 3, 4, or 5 ABI words.
+  error InvalidDataLength();
+
+  /// @notice `data` carried a listing id of 0 or above `type(uint24).max`.
+  error InvalidListing();
+
+  /// @notice `data` named a fee door address that holds no contract code (or an EIP-7702
+  ///         delegation).
+  error FeeDoorNoCode(address feeDoor);
+
+  /// @notice `data` named a fee door whose `FRONT()` or `LISTING()` does not match words 0 and 1.
+  error FeeDoorMismatch(address feeDoor);
+
   /// @notice Execute an exact-input fill against an Efficient PropAMM listing.
-  /// @param data ABI-encoded: (address front, uint24 listing)
+  /// @param data ABI-encoded:
+  ///             - 2 words (64 bytes): `(address front, uint24 listing)` (front route)
+  ///             - 3 words (96 bytes): `(address front, uint24 listing, address feeDoor)`
+  ///             - 4 words (128 bytes):
+  ///               `(address front, uint24 listing, address feeDoor, uint256 extraFeePpm)`
+  ///             - 5 words (160 bytes):
+  ///               `(address front, uint24 listing, address feeDoor, uint256 extraFeePpm,
+  ///                 uint256 minAmountOut)`
+  ///             When `feeDoor == address(0)`, routes directly to `front`.
+  ///             When `minAmountOut` is omitted or 0, defaults to 1 (venue-level floor; KyberSwap's
+  ///             routing layer enforces overall minReturn).
   /// @param amountIn Amount of tokenIn (already in this contract)
   /// @param tokenIn Input token address
   /// @param tokenOut Output token address
   /// @param recipient Recipient of the output
   /// @return amountUnused Always zero: a fill takes the whole input or reverts
-  /// @return amountOut Amount of tokenOut paid to the recipient
+  /// @return amountOut Amount of tokenOut paid to the recipient (net after fee on a door route)
   function executeEfficientProp(
     bytes calldata data,
     uint256 amountIn,
@@ -36,19 +75,61 @@ contract EfficientPropAdapter {
     address tokenOut,
     address recipient
   ) external payable returns (uint256 amountUnused, uint256 amountOut) {
+    uint256 len = data.length;
+    if (len != 64 && len != 96 && len != 128 && len != 160) revert InvalidDataLength();
+
     IPropAMMFront front = IPropAMMFront(data.decodeAddress(0));
-    uint24 listing = uint24(data.decodeUint256(1));
-    address pool = front.payPoolOf(listing);
+    uint256 rawListing = data.decodeUint256(1);
+    if (rawListing == 0 || rawListing > type(uint24).max) revert InvalidListing();
+    uint24 listing = uint24(rawListing);
+
+    uint256 minOut = len >= 160 ? data.decodeUint256(4) : 1;
+    if (minOut == 0) minOut = 1;
+
+    address feeDoor = len >= 96 ? data.decodeAddress(2) : address(0);
+    if (feeDoor != address(0)) {
+      if (!_hasCode(feeDoor)) revert FeeDoorNoCode(feeDoor);
+      IPropAMMFeeDoor door = IPropAMMFeeDoor(feeDoor);
+      if (door.FRONT() != address(front) || door.LISTING() != listing) {
+        revert FeeDoorMismatch(feeDoor);
+      }
+      uint256 extraFeePpm = len >= 128 ? data.decodeUint256(3) : 0;
+
+      tokenIn.forceApprove(feeDoor, amountIn);
+      amountOut =
+        door.swapWithExtraFees(tokenIn, tokenOut, amountIn, minOut, block.timestamp, extraFeePpm);
+      if (recipient != address(this)) {
+        tokenOut.safeTransfer(recipient, amountOut);
+      }
+      return (0, amountOut);
+    }
+
+    // a listing with a credit mode is never paid ahead of the call
+    IPropAMMFront.DoorViewHead memory v = front.doorView(listing);
+    address pool = v.creditMode == 0 ? v.pool : address(0);
     if (pool != address(0)) {
       tokenIn.safeTransfer(pool, amountIn);
-      amountOut =
-        front.swapExactInPaid(tokenIn, tokenOut, amountIn, 1, recipient, block.timestamp, listing);
+      amountOut = front.swapExactInPaid(
+        tokenIn, tokenOut, amountIn, minOut, recipient, block.timestamp, listing
+      );
     } else {
-      if (IERC20(tokenIn).allowance(address(this), address(front)) < amountIn) {
-        tokenIn.forceApprove(address(front), type(uint256).max);
-      }
+      tokenIn.forceApprove(address(front), amountIn);
       amountOut =
-        front.swapSender(tokenIn, tokenOut, amountIn, 1, recipient, block.timestamp, listing);
+        front.swapSender(tokenIn, tokenOut, amountIn, minOut, recipient, block.timestamp, listing);
     }
+  }
+
+  /// @dev Non-empty contract bytecode and not a 23-byte EIP-7702 delegation (`0xef0100...`).
+  function _hasCode(address a) private view returns (bool) {
+    uint256 sz = a.code.length;
+    if (sz == 0) return false;
+    if (sz != 23) return true;
+    uint256 head;
+    assembly ('memory-safe') {
+      mstore(0, 0)
+      extcodecopy(a, 0, 0, 3)
+      head := shr(232, mload(0))
+    }
+    return head != 0xef0100;
   }
 }
