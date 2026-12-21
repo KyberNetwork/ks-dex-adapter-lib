@@ -4,19 +4,29 @@ Executes exact-input trades of an Efficient PropAMM listing, using input already
 
 A listing's door sits at a CREATE2 address its door factory derives from the listing id (`doorOf(listing)`). The companion `efficient-prop` source lists one pool per door, with the listing's door as the pool address, and carries the front and the listing in the pool's data. It lists a listing only where its maker's desk contract is in its config's `approvedDesks`, which is empty by default.
 
-The front proxy and the listing-door factory each hold their own deterministic address across chains, with each chain's own build behind the proxy; the fee-door factory is deployed per chain. The adapter holds no address and no chain-specific rule, so the same code is deployed on each chain, one deployment a chain:
+The front proxy and core protocol contracts hold deterministic addresses across the five production chains, with each chain's own build behind the front proxy; the fee-door factory is deployed per chain. The adapter holds no address and no chain-specific rule, so the same code is deployed on each chain, one deployment a chain:
 
-| Contract | Address | Ethereum | Base | BNB Chain |
-|---|---|---|---|---|
-| Front (proxy) | `0x0000000000aA12e24c43369A03A4b916D3Cd7CED` | [deployed](https://etherscan.io/address/0x0000000000aA12e24c43369A03A4b916D3Cd7CED) | pending | pending |
-| Listing-door factory | `0x96aff8335B2Ad024557885e76338A519DE788e95` | [deployed](https://etherscan.io/address/0x96aff8335B2Ad024557885e76338A519DE788e95) | pending | pending |
-| Fee-door factory | `0xe58e2a94d84ad2366964e4aACa917fc375fd4C1f` | [deployed](https://etherscan.io/address/0xe58e2a94d84ad2366964e4aACa917fc375fd4C1f) | pending | pending |
+| Contract | Address | Ethereum (`1`) | Base (`8453`) | BNB Chain (`56`) | Arbitrum One (`42161`) | Robinhood Chain (`4663`) |
+|---|---|---|---|---|---|---|
+| `PropAMMFront` (deterministic cross-chain proxy) | `0x0000000000aA12e24c43369A03A4b916D3Cd7CED` | [deployed](https://etherscan.io/address/0x0000000000aA12e24c43369A03A4b916D3Cd7CED) | not yet deployed | [deployed](https://bscscan.com/address/0x0000000000aA12e24c43369A03A4b916D3Cd7CED) | not yet deployed | not yet deployed |
+| `ListingDoors` (door factory) | `0x96aff8335B2Ad024557885e76338A519DE788e95` | [deployed](https://etherscan.io/address/0x96aff8335B2Ad024557885e76338A519DE788e95) | not yet deployed | [deployed](https://bscscan.com/address/0x96aff8335B2Ad024557885e76338A519DE788e95) | not yet deployed | not yet deployed |
+| `PropAMMSwapDoor` | `0x2602b4eCe95f2c2Eb39b11012Bd9E90320280cb1` | [deployed](https://etherscan.io/address/0x2602b4eCe95f2c2Eb39b11012Bd9E90320280cb1) | not yet deployed | [deployed](https://bscscan.com/address/0x2602b4eCe95f2c2Eb39b11012Bd9E90320280cb1) | not yet deployed | not yet deployed |
+| `PropAMMFeeDoors` (fee-door factory) | `0xe58e2a94d84ad2366964e4aACa917fc375fd4C1f` | [deployed](https://etherscan.io/address/0xe58e2a94d84ad2366964e4aACa917fc375fd4C1f) | not yet deployed | not yet deployed | not yet deployed | not yet deployed |
 
-On Ethereum, the first `wstETH/WETH` listing has also landed on this front (pool `0x2147c627B6841520903Ea4522afF8d4Ee8D54b02`, listing 1 door `0xA99666FD9604b619948273B7Dc07DcA3f67ae8C2`, Desk 1 `0x7B5E145257eCb84Aa35c748b9941df564750a1d0`, Stork Fast source ID `1` at `0xa9cf6aE895ADf960fc890cA6D1F6A61f339D9E5E`). No per-listing fee door is opened on chain yet, so fee-door routing stays off until a listing's fee door is deployed and verified.
+Core protocol contracts live on all five chains (`1`, `8453`, `56`, `42161`, `4663`):
+- `FLAMMFactory`: `0x3a3c16fc371CE630Dd4E672b7fDEC632DAD7Ea69`
+- `PropAMMLauncher`: `0x2E95bEe8dC99C8d3B39960b18692F618de3becc9`
+- `MMRouter`: `0x45B01A518de2742F21f7083ef6A8cd90622f249b`
+- `PriceFeed`: `0x45f0A880759A4F8dc15e3d7840A44C07Afa82dC6`
+
+BNB Chain (`56`) BAP-710 block door:
+- `PropAMMBlockDoor`: `0x5c763d9c322ab8E6e5EF550d4B9793aE67b9E93d` (live on BNB Chain)
+
+The current `FLAMMFactory` (`0x3a3c16fc371CE630Dd4E672b7fDEC632DAD7Ea69`) and `PropAMMSwapDoor` (`0x2602b4eCe95f2c2Eb39b11012Bd9E90320280cb1`) are deployed on Ethereum; credit-mode listings on `poolCodeVersion() == 5` pools use this same adapter. No per-listing fee door is opened on chain yet, so fee-door routing stays off until a listing's fee door is deployed and verified.
 
 The adapter holds no hardcoded front or factory address and fills listings of either front build with the same code.
 
-Ethereum runs (and BNB Chain targets) the builder build, where a maker's update lands only in a block a builder builds with it. Base targets the storage build, where a maker's word stands in storage until it ends.
+Ethereum (`1`, `laneKind=0`, `clockMode=0`, 12 s blocks) and BNB Chain (`56`, `laneKind=2`, `clockMode=3`, 450 ms blocks; reads whole seconds until BEP-706 is active on-chain) run the builder build (desk code hash `0x531dbe74…9e07`), where a maker's update lands only in a block a builder builds with it. Base (`8453`, `laneKind=1`, `clockMode=2`, 200 ms blocks via `BaseTime`), Arbitrum One (`42161`, `laneKind=1`, `clockMode=0`, sub-second blocks (varies with activity, whole-second timestamp)), and Robinhood Chain (`4663`, `laneKind=1`, `clockMode=0`, sub-second blocks (varies with activity, whole-second timestamp)) target the storage build (provisional packed-desk code hash `0xade6bed4…aef0`, to be confirmed on-chain once the L2 storage fronts deploy), where a maker's word stands in storage until it ends.
 
 ## Data and fill
 
@@ -47,12 +57,12 @@ The front validates the pair and refuses a size the listing does not fill now wi
 
 ## Limits
 
-- **The block.** On Ethereum and BNB Chain a listing fills only in a block in which its maker's update landed ahead of the fill; a builder places it there. In any other block the door quotes no size (`NoFill`) and a fill reverts with the front's `NoWord()` (or, on a carry-enabled listing in the block after a carried quote, `StalePull()` or `AnchorExpired()`; Ethereum listing 1 has carry off), and the taker pays the gas used up to the revert. The companion source quotes a listing for its next block alone. On BNB Chain the builder that places a desk's update (48 Club) places it ahead of bundles alone, so a route through these listings goes to it as a bundle, never to the public mempool; the companion source quotes a BNB Chain front only where its config states that (`bundleOnly`). On Base a listing fills in any block while its maker's word stands.
-- **The tip cap.** A listing may cap the priority fee per gas it fills at, and a fill above the cap reverts with `TipCapped()`. On Ethereum and BNB Chain a cap of 0 means no cap; on Base it fills nothing. The companion source carries each listing's cap in the pool's meta (`tipCapWei`) and leaves out a listing whose nonzero cap is under its config's `minTipCapWei` (by default 2 gwei on Ethereum and 0.1 gwei on BNB Chain). A route sent with a tip above a listed cap still reverts.
+- **The block.** On Ethereum and BNB Chain a listing fills only in a block in which its maker's update landed ahead of the fill; a builder places it there. In any other block the door quotes no size (`NoFill`) and a fill reverts with the front's `NoWord()` (or, on a carry-enabled listing in the block after a carried quote, `StalePull()` or `AnchorExpired()`; Ethereum listing 1 has carry off), and the taker pays the gas used up to the revert. The companion source quotes a listing for its next block alone. On BNB Chain the block builder that places a desk's update places it ahead of bundles alone, so a route through these listings goes to it as a bundle, never to the public mempool; the companion source quotes a BNB Chain front only where its config states that (`bundleOnly`). On the storage chains (Base, Arbitrum One, Robinhood Chain) a listing fills in any block while its maker's word stands.
+- **The tip cap.** A listing may cap the priority fee per gas it fills at, and a fill above the cap reverts with `TipCapped()`. On Ethereum and BNB Chain a cap of 0 means no cap; on the storage chains (Base, Arbitrum One, Robinhood Chain) it fills nothing. The companion source carries each listing's cap in the pool's meta (`tipCapWei`) and leaves out a listing whose nonzero cap is under its config's `minTipCapWei` (by default 2 gwei on Ethereum and 0.1 gwei on BNB Chain). A route sent with a tip above a listed cap still reverts.
 - **Price sources and tokens.** A listing may read a price source, a contract its operator binds, whose code runs inside the quote and again inside the fill and can tell the two apart. The companion source serves such a listing only where every source it reads is on its config's approved list, which is empty by default. The same holds for a listing's two tokens, which neither the adapter nor the source screens: route through a listing only where its tokens' code cannot change and moves exactly the amounts asked.
 - **Gas limits.** The least gas limit that let a fill through this adapter was 21% to 29% above the gas its receipt reports, since each call down to the pool and its lending venue forwards at most 63/64 of the gas left. Set a route's limit at 1.3 times its expected gas or more. A credit route costs several times a custody fill, so set its limit from a simulation of the route.
 
-On Ethereum and BNB Chain each settled fill logs one `Swapped` at the listing's quote contract, with the front's caller as `sender` (the adapter's caller frame). On Base a fill logs the front's `PoolFill` alone.
+On Ethereum and BNB Chain each settled fill logs one `Swapped` at the listing's quote contract, with the front's caller as `sender` (the adapter's caller frame). On the storage chains (Base, Arbitrum One, Robinhood Chain) a fill logs the front's `PoolFill` alone.
 
 ## Tests
 

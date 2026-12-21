@@ -85,9 +85,13 @@ contract EfficientPropAdapterTest is Test {
   ///      `sourceIds`. Version-2 listings never read legacy depth words 3-6.
   uint256 constant STORE = 0xca023b73b2185d1ba92ba3c09f7870c56c9bdadd91407b68ebb408947da60b00;
   uint256 constant RECORDS = 18;
-  /// @dev The pool's ERC-7201 namespace (`FLAMMStore.LOCATION`); its word 3 is the custody word,
-  ///      the pool asset's held custody in the low 128 bits and token 1's above.
-  uint256 constant POOL_STORE = 0x5b7e76949cacd5346234367c3806fe494a22f183af782d834d5fc4ee5b0f4500;
+  /// @dev The `poolCodeVersion() == 5` pool's ERC-7201 namespace (`FLAMMStore.LOCATION`,
+  ///      `src/protocol/libraries/FLAMMStore.sol:415-417` at deployed core `3757f34c24`):
+  ///      `Word 5: uint128 custody0 [0..127] | uint128 custody1 [128..255]` (`POOL_STORE + 5`).
+  ///      The fork suite skips cleanly while `FRONT == address(0)` or `BLOCK == 0`; any live fork
+  ///      run must point `CREDIT` and `BLOCK` at a `poolCodeVersion() == 5` pool (not the legacy
+  ///      block 26503412 pool).
+  uint256 constant POOL_STORE = 0x66e1aa94c25031b00d0e35deb1238fde21f1c28224922a560b8447ef3547a900;
   uint256 constant DUST = 12_345;
 
   EfficientPropAdapter adapter;
@@ -147,7 +151,7 @@ contract EfficientPropAdapterTest is Test {
   ///      room check reads (the pool's own record, not its token balance).
   function _fundWeth(address pool, uint256 amount) internal {
     deal(WETH, pool, WETH.balanceOf(pool) + amount);
-    bytes32 slot = bytes32(POOL_STORE + 3);
+    bytes32 slot = bytes32(POOL_STORE + 5);
     uint256 word = uint256(vm.load(pool, slot));
     uint256 held1 = (word >> 128) + amount;
     vm.store(pool, slot, bytes32((held1 << 128) | (word & type(uint128).max)));
