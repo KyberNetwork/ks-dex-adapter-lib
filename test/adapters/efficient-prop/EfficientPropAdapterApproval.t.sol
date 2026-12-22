@@ -18,6 +18,9 @@ contract MockPropAMMFront {
   address public pool;
   uint8 public creditMode;
   uint256 public viewWords = 25;
+  /// @dev The front names its pool for every listing, as a newer build does; unset, it names none
+  ///      for a listing with a credit mode, as an older build does.
+  bool public namesEveryPool;
   uint8 public entry;
 
   function setPool(address p) external {
@@ -30,6 +33,15 @@ contract MockPropAMMFront {
 
   function setViewWords(uint256 words) external {
     viewWords = words;
+  }
+
+  function setNamesEveryPool(bool names) external {
+    namesEveryPool = names;
+  }
+
+  /// @dev The pool a payer sends a fill's input to before the paid entry: zero, the pull.
+  function payPoolOf(uint24) external view returns (address) {
+    return creditMode == 0 || namesEveryPool ? pool : address(0);
   }
 
   /// @dev The view's words: the pool at word 3, the credit mode at word 15, the rest zero.
@@ -74,12 +86,12 @@ contract MockPropAMMFront {
 }
 
 /// @notice The adapter's entries and approvals, against a mock front and one token of each kind an
-///         approval meets. A listing with a credit mode fills through the allowance entry even when
-///         `doorView` names a pool for it: the mock names the pool for it, and its pool is paid
-///         nothing. The fill approves the front for exactly the input, which the front pulls
-///         whole, so no allowance outlives the call, for a standard token, a token that refuses a
-///         nonzero-to-nonzero approval and returns nothing (USDT), one that returns nothing, and
-///         one with a 96-bit allowance (UNI, COMP).
+///         approval meets. The front picks the entry by the pool it names (`payPoolOf`): where it
+///         names none, as an older build does for a credit listing, the fill goes through the
+///         allowance entry and the pool is paid nothing. That fill approves the front for exactly
+///         the input, which the front pulls whole, so no allowance outlives the call, for a
+///         standard token, a token that refuses a nonzero-to-nonzero approval and returns nothing
+///         (USDT), one that returns nothing, and one with a 96-bit allowance (UNI, COMP).
 contract EfficientPropAdapterApprovalTest is Test {
   uint24 constant LISTING = 7;
   uint256 constant AMOUNT = 1000e6;
@@ -96,7 +108,7 @@ contract EfficientPropAdapterApprovalTest is Test {
     front = new MockPropAMMFront();
     out = new StandardToken();
     out.mint(address(front), type(uint128).max);
-    // a credit listing whose pool the front names
+    // a credit listing on an older build, which names no pool for it
     front.setCreditMode(1);
     front.setPool(payPool);
   }
@@ -132,15 +144,12 @@ contract EfficientPropAdapterApprovalTest is Test {
     _creditFill(ApprovalTokenBase(address(new Uint96Token())), type(uint96).max - 1);
   }
 
-  /// @dev Each credit mode, on the front's view and the earlier build's: the pull, though the front
-  ///      names the pool, and nothing paid to the pool.
-  function test_creditListing_takesThePull_whenPayPoolOfNamesAPool() public {
-    for (uint256 words = 24; words <= 25; ++words) {
-      front.setViewWords(words);
-      for (uint8 mode = 1; mode <= 3; ++mode) {
-        front.setCreditMode(mode);
-        _creditFill(ApprovalTokenBase(address(new StandardToken())), AMOUNT);
-      }
+  /// @dev Each credit mode, on a front that names its pool for every listing: the pool is paid and
+  ///      the paid entry fills, as on a listing with no credit mode.
+  function test_creditListing_isPaidAhead_whenPayPoolOfNamesAPool() public {
+    front.setNamesEveryPool(true);
+    for (uint8 mode = 1; mode <= 3; ++mode) {
+      _paidFill(mode);
     }
   }
 
@@ -157,12 +166,12 @@ contract EfficientPropAdapterApprovalTest is Test {
   function test_paidFill_approvesNothing() public {
     for (uint256 words = 24; words <= 25; ++words) {
       front.setViewWords(words);
-      _paidFill();
+      _paidFill(0);
     }
   }
 
-  function _paidFill() internal {
-    front.setCreditMode(0);
+  function _paidFill(uint8 mode) internal {
+    front.setCreditMode(mode);
     address pool = payPool;
     StandardToken token = new StandardToken();
     token.mint(address(adapter), AMOUNT);

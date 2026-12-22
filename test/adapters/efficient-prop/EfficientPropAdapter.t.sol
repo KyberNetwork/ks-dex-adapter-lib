@@ -39,6 +39,8 @@ interface IPropAMMFrontTestViews {
 
   function doorView(uint24 listing) external view returns (DoorView memory);
 
+  function payPoolOf(uint24 listing) external view returns (address);
+
   function deskCellOf(uint32 desk) external view returns (address);
 
   /// @notice What `swapSender` pays now. Reverts where the listing does not fill `amountIn`.
@@ -61,7 +63,7 @@ interface IPrintSourceTestViews {
 }
 
 /// @notice Fork test of the adapter against an Ethereum front: four fuzzed cases, two per listing
-///         (custody paid-entry route and credit pull route).
+///         (custody and credit), each through the entry the front names (`payPoolOf`).
 ///
 ///         `_land` seeds version-2 controls (full 32-bit key epoch in bits 136-167 and a fresh
 ///         consent nonce) and pushes a 55-byte `PropAMMDesk` quote record carrying the 128-bit
@@ -170,10 +172,10 @@ contract EfficientPropAdapterTest is Test {
     deal(tokenOut, address(adapter), DUST);
     uint256 recipientBefore = tokenOut.balanceOf(recipient);
 
-    // the entry: the pull on a listing with a credit mode, read from the listing, else the paid one
+    // the entry: the paid one where the front names a pool for the listing, else the pull
     bool credit = FRONT.doorView(listing).creditMode != 0;
     assertEq(credit, listing == CREDIT, 'the listing reads its credit mode');
-    if (credit) {
+    if (FRONT.payPoolOf(listing) == address(0)) {
       vm.expectCall(
         address(FRONT),
         abi.encodeCall(

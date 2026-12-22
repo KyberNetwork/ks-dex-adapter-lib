@@ -12,7 +12,8 @@ import 'src/adapters/efficient-prop/EfficientPropAdapter.sol';
 ///         - `swapSender` (selector `0x00f79426`) pulls `amountIn` from `msg.sender` and pays
 ///           configured `grossOut` (or `amountIn` if `grossOut == 0`), reverting `Slippage()`
 ///           when `out < minAmountOut`.
-///         - `swapExactInPaid` refuses any listing with `creditMode != 0` (`NotEnoughDepth()`),
+///         - `swapExactInPaid` refuses a listing with `creditMode != 0` (`NotEnoughDepth()`) unless
+///           `namesEveryPool` is set, as `payPoolOf` answers,
 ///           reverts `Slippage()` when `out < minAmountOut`, and pays `grossOut` to `recipient`.
 ///         - `doorView` answers the 25-word static layout (`pool` at word 3, `creditMode` at
 ///           word 15).
@@ -21,14 +22,15 @@ contract MockFeeFront {
 
   error Slippage();
   error NotEnoughDepth();
-  error UnexpectedPayPoolOf();
+  error UnexpectedDoorView();
 
   address public pool;
   uint8 public creditMode;
   uint256 public fixedGrossOut;
   uint8 public lastEntry; // 1 = swapSender, 2 = swapExactInPaid
   bool public revertSwap;
-  bool public revertPayPoolOf;
+  bool public revertDoorView;
+  bool public namesEveryPool;
 
   function setPool(address p) external {
     pool = p;
@@ -46,17 +48,21 @@ contract MockFeeFront {
     revertSwap = shouldRevert;
   }
 
-  function setRevertPayPoolOf(bool shouldRevert) external {
-    revertPayPoolOf = shouldRevert;
+  function setRevertDoorView(bool shouldRevert) external {
+    revertDoorView = shouldRevert;
+  }
+
+  function setNamesEveryPool(bool names) external {
+    namesEveryPool = names;
   }
 
   function payPoolOf(uint24) external view returns (address) {
-    if (revertPayPoolOf) revert UnexpectedPayPoolOf();
-    // Matches current PropAMMFront.payPoolOf: returns zero on credit listings.
-    return creditMode == 0 ? pool : address(0);
+    // An older build returns zero on credit listings; a newer one names the pool on every listing.
+    return creditMode == 0 || namesEveryPool ? pool : address(0);
   }
 
   function doorView(uint24) external view returns (bytes memory) {
+    if (revertDoorView) revert UnexpectedDoorView();
     bytes memory ret = new bytes(32 * 25);
     (address p, uint256 mode) = (pool, creditMode);
     assembly {
@@ -96,7 +102,9 @@ contract MockFeeFront {
     uint256,
     uint24
   ) external returns (uint256 out) {
-    if (revertSwap || creditMode != 0) revert NotEnoughDepth();
+    if (revertSwap || (creditMode != 0 && !namesEveryPool)) {
+      revert NotEnoughDepth();
+    }
     lastEntry = 2;
     out = _gross(amountIn);
     if (out < minAmountOut) revert Slippage();
@@ -747,7 +755,8 @@ contract EfficientPropAdapterFeeDoorTest is Test {
     front.setCreditMode(0);
     tokenIn.mint(address(adapter), RIG_AMOUNT_IN);
     bytes memory frontData = abi.encode(address(front), uint256(maxListing));
-    vm.expectCall(address(front), abi.encodeCall(IPropAMMFront.doorView, (maxListing)));
+    // two calls, the adapter's on the front route and the door's own on the second
+    vm.expectCall(address(front), abi.encodeCall(MockFeeFront.payPoolOf, (maxListing)), 2);
     (uint256 frontUnused, uint256 frontOut) = adapter.executeEfficientProp(
       frontData, RIG_AMOUNT_IN, address(tokenIn), address(tokenOut), recipient
     );
@@ -870,48 +879,49 @@ contract EfficientPropAdapterFeeDoorTest is Test {
     }
   }
 
-  /// @dev Front route derives `pool` solely from `doorView(listing)` and never calls `payPoolOf`.
-  function test_frontRoute_usesDoorViewPoolWithoutCallingPayPoolOf() public {
-    front.setRevertPayPoolOf(true);
+  /// @dev Front route takes the pool, and with it the entry, from `payPoolOf(listing)` alone and
+  ///      never reads `doorView`.
+  function test_frontRoute_asksPayPoolOfWithoutReadingDoorView() public {
+    front.setRevertDoorView(true);
     bytes memory data = abi.encode(address(front), uint256(LISTING));
 
-    // 1. Custody listing (`creditMode == 0`, nonzero `pool`): pushes to `v.pool`, no `payPoolOf`.
+    // 1. Custody listing (`creditMode == 0`, nonzero `pool`): pushes to that pool, no `doorView`.
     uint256 snap = vm.snapshotState();
     front.setCreditMode(0);
     tokenIn.mint(address(adapter), RIG_AMOUNT_IN);
-    vm.expectCall(address(front), abi.encodeCall(IPropAMMFront.doorView, (LISTING)));
+    vm.expectCall(address(front), abi.encodeCall(MockFeeFront.payPoolOf, (LISTING)));
     (, uint256 outCustody) = adapter.executeEfficientProp(
       data, RIG_AMOUNT_IN, address(tokenIn), address(tokenOut), recipient
     );
-    assertEq(outCustody, RIG_GROSS_OUT, 'custody fill succeeds without payPoolOf');
-    assertEq(tokenIn.balanceOf(payPool), RIG_AMOUNT_IN, 'paid directly to doorView pool');
+    assertEq(outCustody, RIG_GROSS_OUT, 'custody fill succeeds without doorView');
+    assertEq(tokenIn.balanceOf(payPool), RIG_AMOUNT_IN, 'paid directly to the named pool');
     assertEq(front.lastEntry(), 2, 'custody listing uses swapExactInPaid');
     vm.revertToState(snap);
 
-    // 2. Credit listing (`creditMode != 0`, nonzero `pool`): pulls via `swapSender`,
-    //    never calls `payPoolOf`.
+    // 2. Credit listing the front names no pool for: pulls via `swapSender`,
+    //    never reads `doorView`.
     front.setCreditMode(2);
     tokenIn.mint(address(adapter), RIG_AMOUNT_IN);
-    vm.expectCall(address(front), abi.encodeCall(IPropAMMFront.doorView, (LISTING)));
+    vm.expectCall(address(front), abi.encodeCall(MockFeeFront.payPoolOf, (LISTING)));
     (, uint256 outCredit) = adapter.executeEfficientProp(
       data, RIG_AMOUNT_IN, address(tokenIn), address(tokenOut), recipient
     );
-    assertEq(outCredit, RIG_GROSS_OUT, 'credit fill succeeds without payPoolOf');
+    assertEq(outCredit, RIG_GROSS_OUT, 'credit fill succeeds without doorView');
     assertEq(tokenIn.balanceOf(payPool), 0, 'credit listing never pays pool ahead');
     assertEq(tokenIn.allowance(address(adapter), address(front)), 0, 'no allowance stands');
     assertEq(front.lastEntry(), 1, 'credit listing uses swapSender');
     vm.revertToState(snap);
 
     // 3. Unbound listing (`creditMode == 0`, `pool == address(0)`): pulls via `swapSender`, no
-    //    `payPoolOf`.
+    //    `doorView`.
     front.setCreditMode(0);
     front.setPool(address(0));
     tokenIn.mint(address(adapter), RIG_AMOUNT_IN);
-    vm.expectCall(address(front), abi.encodeCall(IPropAMMFront.doorView, (LISTING)));
+    vm.expectCall(address(front), abi.encodeCall(MockFeeFront.payPoolOf, (LISTING)));
     (, uint256 outUnbound) = adapter.executeEfficientProp(
       data, RIG_AMOUNT_IN, address(tokenIn), address(tokenOut), recipient
     );
-    assertEq(outUnbound, RIG_GROSS_OUT, 'unbound fallback succeeds without payPoolOf');
+    assertEq(outUnbound, RIG_GROSS_OUT, 'unbound fallback succeeds without doorView');
     assertEq(front.lastEntry(), 1, 'zero pool falls back to swapSender');
     vm.revertToStateAndDelete(snap);
   }
