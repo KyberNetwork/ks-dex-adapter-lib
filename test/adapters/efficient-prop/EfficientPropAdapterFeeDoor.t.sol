@@ -926,6 +926,58 @@ contract EfficientPropAdapterFeeDoorTest is Test {
     vm.revertToStateAndDelete(snap);
   }
 
+  /// @dev A refusal after the payment, on each credit mode and on both builds of the front: the
+  ///      whole call is undone, so a caller that catches it holds its input, the pool holds none
+  ///      and no approval stands. The pool is paid first wherever the front names it: a listing
+  ///      with no credit mode on both builds, and the three with one on the newer build.
+  function test_frontRoute_refusalAfterThePayment_leavesTheInputWhole() public {
+    bytes memory data = abi.encode(address(front), uint256(LISTING));
+    front.setRevertSwap(true);
+    tokenIn.mint(address(adapter), RIG_AMOUNT_IN);
+    vm.expectCall(
+      address(tokenIn),
+      abi.encodeWithSignature('transfer(address,uint256)', payPool, RIG_AMOUNT_IN),
+      5
+    );
+    for (uint256 names; names < 2; ++names) {
+      front.setNamesEveryPool(names == 1);
+      for (uint8 mode; mode <= 3; ++mode) {
+        front.setCreditMode(mode);
+        try adapter.executeEfficientProp(
+          data, RIG_AMOUNT_IN, address(tokenIn), address(tokenOut), recipient
+        ) {
+          revert('a refused fill must not pass');
+        } catch (bytes memory why) {
+          assertEq(why, abi.encodePacked(MockFeeFront.NotEnoughDepth.selector), 'front refuses');
+        }
+        assertEq(tokenIn.balanceOf(address(adapter)), RIG_AMOUNT_IN, 'the input is whole');
+        assertEq(tokenIn.balanceOf(payPool), 0, 'the pool keeps none');
+        assertEq(tokenIn.allowance(address(adapter), address(front)), 0, 'no allowance stands');
+      }
+    }
+  }
+
+  /// @dev A listing never reserved, on both builds: the front names no pool for it, and its
+  ///      allowance entry refuses the fill, the input left whole.
+  function test_frontRoute_unreservedListing_isRefusedByThePull() public {
+    bytes memory data = abi.encode(address(front), uint256(LISTING));
+    front.setPool(address(0));
+    front.setRevertSwap(true);
+    tokenIn.mint(address(adapter), RIG_AMOUNT_IN);
+    vm.expectCall(address(front), abi.encodeWithSelector(IPropAMMFront.swapSender.selector), 2);
+    for (uint256 names; names < 2; ++names) {
+      front.setNamesEveryPool(names == 1);
+      try adapter.executeEfficientProp(
+        data, RIG_AMOUNT_IN, address(tokenIn), address(tokenOut), recipient
+      ) {
+        revert('a refused fill must not pass');
+      } catch (bytes memory why) {
+        assertEq(why, abi.encodePacked(MockFeeFront.NotEnoughDepth.selector), 'the front refuses');
+      }
+      assertEq(tokenIn.balanceOf(address(adapter)), RIG_AMOUNT_IN, 'the input is whole');
+    }
+  }
+
   /// @dev Malformed calldata lengths revert `InvalidDataLength`.
   function test_invalidDataLength_reverts() public {
     bytes[4] memory bad = [new bytes(0), abi.encode(address(front)), new bytes(95), new bytes(192)];

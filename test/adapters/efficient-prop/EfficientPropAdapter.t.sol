@@ -77,6 +77,14 @@ contract EfficientPropAdapterTest is Test {
   uint24 constant CUSTODY = 0;
   uint24 constant CREDIT = 0;
   uint256 constant BLOCK = 0;
+  /// @dev Set with `FRONT` and `BLOCK`, from the build's source and never from the front's answer:
+  ///      the code hash of the implementation behind `FRONT`, and whether that build's paid entry
+  ///      takes a listing with a credit mode.
+  bytes32 constant BUILD_CODEHASH = bytes32(0);
+  bool constant BUILD_PAYS_CREDIT_AHEAD = false;
+  /// @dev ERC-1967: the slot that holds a proxy's implementation.
+  bytes32 constant IMPLEMENTATION =
+    0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
   address constant WSTETH = 0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0;
   address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
   address constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
@@ -175,6 +183,13 @@ contract EfficientPropAdapterTest is Test {
     // the entry: the paid one where the front names a pool for the listing, else the pull
     bool credit = FRONT.doorView(listing).creditMode != 0;
     assertEq(credit, listing == CREDIT, 'the listing reads its credit mode');
+    if (credit) {
+      address build = address(uint160(uint256(vm.load(address(FRONT), IMPLEMENTATION))));
+      assertEq(build.codehash, BUILD_CODEHASH, 'the build the entry is stated for');
+      assertEq(
+        FRONT.payPoolOf(listing) != address(0), BUILD_PAYS_CREDIT_AHEAD, 'the entry of this build'
+      );
+    }
     if (FRONT.payPoolOf(listing) == address(0)) {
       vm.expectCall(
         address(FRONT),

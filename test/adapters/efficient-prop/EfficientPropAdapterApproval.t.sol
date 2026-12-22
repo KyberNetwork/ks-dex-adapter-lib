@@ -144,6 +144,15 @@ contract EfficientPropAdapterApprovalTest is Test {
     _creditFill(ApprovalTokenBase(address(new Uint96Token())), type(uint96).max - 1);
   }
 
+  /// @dev Each credit mode, on a front that names no pool for a credit listing: the pull, and
+  ///      nothing paid to the pool.
+  function test_creditListing_takesThePull_whenPayPoolOfNamesNone() public {
+    for (uint8 mode = 1; mode <= 3; ++mode) {
+      front.setCreditMode(mode);
+      _creditFill(ApprovalTokenBase(address(new StandardToken())), AMOUNT);
+    }
+  }
+
   /// @dev Each credit mode, on a front that names its pool for every listing: the pool is paid and
   ///      the paid entry fills, as on a listing with no credit mode.
   function test_creditListing_isPaidAhead_whenPayPoolOfNamesAPool() public {
