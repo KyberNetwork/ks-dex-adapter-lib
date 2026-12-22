@@ -11,7 +11,7 @@ The front proxy and core protocol contracts hold deterministic addresses across 
 | `PropAMMFront` (deterministic cross-chain proxy) | `0x0000000000aA12e24c43369A03A4b916D3Cd7CED` | [deployed](https://etherscan.io/address/0x0000000000aA12e24c43369A03A4b916D3Cd7CED) | not yet deployed | [deployed](https://bscscan.com/address/0x0000000000aA12e24c43369A03A4b916D3Cd7CED) | not yet deployed | not yet deployed |
 | `ListingDoors` (door factory) | `0x96aff8335B2Ad024557885e76338A519DE788e95` | [deployed](https://etherscan.io/address/0x96aff8335B2Ad024557885e76338A519DE788e95) | not yet deployed | [deployed](https://bscscan.com/address/0x96aff8335B2Ad024557885e76338A519DE788e95) | not yet deployed | not yet deployed |
 | `PropAMMSwapDoor` | `0x2602b4eCe95f2c2Eb39b11012Bd9E90320280cb1` | [deployed](https://etherscan.io/address/0x2602b4eCe95f2c2Eb39b11012Bd9E90320280cb1) | not yet deployed | [deployed](https://bscscan.com/address/0x2602b4eCe95f2c2Eb39b11012Bd9E90320280cb1) | not yet deployed | not yet deployed |
-| `PropAMMFeeDoors` (fee-door factory) | `0xe58e2a94d84ad2366964e4aACa917fc375fd4C1f` | [deployed](https://etherscan.io/address/0xe58e2a94d84ad2366964e4aACa917fc375fd4C1f) | not yet deployed | not yet deployed | not yet deployed | not yet deployed |
+| `PropAMMFeeDoors` (fee-door factory) | `0x85eCC0d5747c76d928AB50AC7697D3B8d99120A4` | [deployed](https://etherscan.io/address/0x85eCC0d5747c76d928AB50AC7697D3B8d99120A4) | not yet deployed | not yet deployed | not yet deployed | not yet deployed |
 
 Core protocol contracts live on all five chains (`1`, `8453`, `56`, `42161`, `4663`):
 - `FLAMMFactory`: `0x3a3c16fc371CE630Dd4E672b7fDEC632DAD7Ea69`
