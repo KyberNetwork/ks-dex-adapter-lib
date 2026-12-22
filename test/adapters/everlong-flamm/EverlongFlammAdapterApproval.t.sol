@@ -17,6 +17,9 @@ contract MockFlammPool {
   uint8 public entered;
   address public asset;
   address public loan;
+  /// @dev The pool already holds the input past its custody, sent to it ahead of the fill: it takes
+  ///      that, pulls nothing from its caller and reports the input used, as the pool does.
+  bool public holdsInput;
 
   constructor(address asset_, address loan_) {
     (asset, loan) = (asset_, loan_);
@@ -24,6 +27,10 @@ contract MockFlammPool {
 
   function setCap(uint256 c) external {
     cap = c;
+  }
+
+  function setHoldsInput(bool holds) external {
+    holdsInput = holds;
   }
 
   function swap(address tokenIn, address tokenOut, uint256 amountIn, uint256, address to, uint256)
@@ -55,7 +62,7 @@ contract MockFlammPool {
     returns (uint256 used, uint256 out)
   {
     used = amountIn < cap ? amountIn : cap;
-    tokenIn.safeTransferFrom(msg.sender, address(this), used);
+    if (!holdsInput) tokenIn.safeTransferFrom(msg.sender, address(this), used);
     out = used;
     tokenOut.safeTransfer(to, out);
   }
@@ -126,6 +133,33 @@ contract EverlongFlammAdapterApprovalTest is Test {
     assertEq(amountOut, CLIP, 'the clipped fill is paid');
     assertEq(amountUnused, AMOUNT - CLIP, 'the rest is unused');
     assertEq(token.allowance(address(adapter), address(pool)), AMOUNT - CLIP, 'clear refused');
+  }
+
+  /// @dev A pool that already holds the input, sent to it ahead of the fill, pulls nothing and
+  ///      reports the whole input used: the input stays in the frame, and the approval that nothing
+  ///      spent is cleared, for a standard token and for USDT's approve.
+  function test_inputAlreadyAtThePool_clearsAllowance() public {
+    _swapHeld(_token(new StandardToken()));
+    _swapHeld(_token(new ZeroFirstToken()));
+  }
+
+  /// @dev A new pool of `token` that holds `AMOUNT` of it ahead of the fill, and one swap of
+  ///      `AMOUNT`: paid whole, nothing pulled, and no allowance to the pool left.
+  function _swapHeld(ApprovalTokenBase token) internal {
+    MockFlammPool pool = new MockFlammPool(address(token), address(out));
+    pool.setHoldsInput(true);
+    token.mint(address(pool), AMOUNT);
+    out.mint(address(pool), AMOUNT);
+    token.mint(address(adapter), AMOUNT);
+
+    (uint256 amountUnused, uint256 amountOut) = adapter.executeEverlongFlamm(
+      abi.encode(address(pool), uint256(0)), AMOUNT, address(token), address(out), recipient
+    );
+
+    assertEq(amountOut, AMOUNT, 'the fill is paid whole');
+    assertEq(amountUnused, 0, 'the pool reports the whole input used');
+    assertEq(token.balanceOf(address(adapter)), AMOUNT, 'the pool pulled nothing');
+    assertEq(token.allowance(address(adapter), address(pool)), 0, 'no allowance outlives the hop');
   }
 
   /// @dev A kind above 2 reverts, where it used to fall through to lever-down.
