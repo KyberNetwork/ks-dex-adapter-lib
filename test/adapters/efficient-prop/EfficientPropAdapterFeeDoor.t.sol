@@ -7,6 +7,18 @@ import 'forge-std/Test.sol';
 import '../../helpers/ApprovalTokens.sol';
 import 'src/adapters/efficient-prop/EfficientPropAdapter.sol';
 
+/// @notice The fee door's paid entry, with the door's exact signature (selector `0x2fe9ed24`).
+interface IPropAMMFeeDoorPaidEntry {
+  function swapPaidWithExtraFees(
+    address tokenIn,
+    address tokenOut,
+    uint256 amountIn,
+    uint256 minAmountOut,
+    uint256 expiry,
+    uint256 extraFeePpm
+  ) external returns (uint256 amountOut);
+}
+
 /// @notice Minimal front stand-in that mirrors the PropAMMFront surface called by both
 ///         `EfficientPropAdapter` (front route) and `PropAMMFeeDoor` (door route):
 ///         - `swapSender` (selector `0x00f79426`) pulls `amountIn` from `msg.sender` and pays
@@ -127,6 +139,8 @@ contract MockPropAMMFeeDoor is IPropAMMFeeDoor {
   address public immutable override CLAIMANT;
 
   uint256 public calls;
+  /// @dev The calls among `calls` that took the paid entry.
+  uint256 public paidCalls;
   uint256 public lastExtraFeePpm;
   uint256 public lastMinAmountOut;
 
@@ -200,6 +214,28 @@ contract MockPropAMMFeeDoor is IPropAMMFeeDoor {
     if (tokenIn.balanceOf(address(this)) != held) revert BalanceMismatch(tokenIn);
   }
 
+  /// @dev The paid entry: the input is at the pool the front names, and the door moves none.
+  function swapPaidWithExtraFees(
+    address tokenIn,
+    address tokenOut,
+    uint256 amountIn,
+    uint256 minAmountOut,
+    uint256 expiry,
+    uint256 extraFeePpm
+  ) external returns (uint256) {
+    if (!((tokenIn == TOKEN0 && tokenOut == TOKEN1) || (tokenIn == TOKEN1 && tokenOut == TOKEN0))) {
+      revert UnsupportedPair();
+    }
+    if (block.timestamp > expiry) revert Expired();
+
+    ++calls;
+    ++paidCalls;
+    lastExtraFeePpm = extraFeePpm;
+    lastMinAmountOut = minAmountOut;
+
+    return _fill(true, tokenIn, tokenOut, amountIn, minAmountOut, expiry, extraFeePpm);
+  }
+
   function _fill(
     bool paid,
     address tokenIn,
@@ -236,6 +272,35 @@ contract MockPropAMMFeeDoor is IPropAMMFeeDoor {
       return f.swapExactInPaid(tokenIn, tokenOut, amountIn, minAmountOut, to, deadline, LISTING);
     }
     return f.swapSender(tokenIn, tokenOut, amountIn, minAmountOut, to, deadline, LISTING);
+  }
+}
+
+/// @notice A door with the pull entry alone and no paid entry: it answers `FRONT()` and
+///         `LISTING()`, pulls the input from its caller and fills through the front's `swapSender`,
+///         which pays that caller. It takes no fee.
+contract PullOnlyFeeDoor {
+  using TokenHelper for address;
+
+  address public immutable FRONT;
+  uint24 public immutable LISTING;
+
+  constructor(address front, uint24 listing) {
+    FRONT = front;
+    LISTING = listing;
+  }
+
+  function swapWithExtraFees(
+    address tokenIn,
+    address tokenOut,
+    uint256 amountIn,
+    uint256 minAmountOut,
+    uint256 expiry,
+    uint256
+  ) external payable returns (uint256) {
+    MockFeeFront f = MockFeeFront(FRONT);
+    tokenIn.safeTransferFrom(msg.sender, address(this), amountIn);
+    tokenIn.forceApprove(FRONT, amountIn);
+    return f.swapSender(tokenIn, tokenOut, amountIn, minAmountOut, msg.sender, expiry, LISTING);
   }
 }
 
@@ -288,6 +353,11 @@ contract EfficientPropAdapterFeeDoorTest is Test {
       IPropAMMFeeDoor.swapWithExtraFees.selector, bytes4(0x9e51844f), 'swapWithExtraFees selector'
     );
     assertEq(
+      IPropAMMFeeDoorPaidEntry.swapPaidWithExtraFees.selector,
+      bytes4(0x2fe9ed24),
+      'swapPaidWithExtraFees selector'
+    );
+    assertEq(
       IPropAMMFeeDoor.ExtraFeeTaken.selector,
       bytes32(0xed665031e4fcde2b3bd64646c0471a50a67d44827d133fff5bff723a473cd504),
       'ExtraFeeTaken topic'
@@ -300,15 +370,16 @@ contract EfficientPropAdapterFeeDoorTest is Test {
   }
 
   /// @dev Plain listing (`creditMode == 0`) routed through the fee door with exact fill-rig bytes:
-  ///      calls `swapWithExtraFees` with exact calldata, retains floor fee at door, delivers exact
-  ///      net to recipient, leaves dust untouched and zero allowance.
+  ///      pays the pool the front names, calls `swapPaidWithExtraFees` with exact calldata, makes
+  ///      no approval, retains floor fee at door, delivers exact net to recipient, leaves dust
+  ///      untouched and zero allowance.
   function test_doorRoute_plainListing_fillRigBytes_exactNetAndEvent() public {
     front.setCreditMode(0);
     tokenIn.mint(address(adapter), RIG_AMOUNT_IN + DUST);
     tokenOut.mint(address(adapter), DUST);
 
     bytes memory expectedCall = abi.encodeCall(
-      IPropAMMFeeDoor.swapWithExtraFees,
+      IPropAMMFeeDoorPaidEntry.swapPaidWithExtraFees,
       (
         address(tokenIn),
         address(tokenOut),
@@ -319,6 +390,10 @@ contract EfficientPropAdapterFeeDoorTest is Test {
       )
     );
     vm.expectCall(address(feeDoor), expectedCall);
+    vm.expectCall(
+      address(tokenIn), abi.encodeWithSignature('transfer(address,uint256)', payPool, RIG_AMOUNT_IN)
+    );
+    vm.expectCall(address(tokenIn), abi.encodeWithSelector(StandardToken.approve.selector), 0);
     vm.expectEmit(true, true, false, true, address(feeDoor));
     emit IPropAMMFeeDoor.ExtraFeeTaken(
       address(adapter), address(tokenOut), RIG_GROSS_OUT, RIG_FEE_500, FEE_500_PPM
@@ -334,11 +409,58 @@ contract EfficientPropAdapterFeeDoorTest is Test {
     assertEq(amountOut, RIG_NET_500, 'returns exact net output');
     assertEq(tokenOut.balanceOf(recipient), RIG_NET_500, 'recipient receives exact net');
     assertEq(tokenOut.balanceOf(address(feeDoor)), 1 + RIG_FEE_500, 'door keeps exact floor fee');
-    assertEq(tokenIn.balanceOf(payPool), RIG_AMOUNT_IN, 'plain listing pulls straight to pool');
+    assertEq(tokenIn.balanceOf(payPool), RIG_AMOUNT_IN, 'plain listing pays the pool ahead');
     assertEq(tokenIn.balanceOf(address(adapter)), DUST, 'input dust untouched');
     assertEq(tokenOut.balanceOf(address(adapter)), DUST, 'output dust untouched');
     assertEq(tokenIn.allowance(address(adapter), address(feeDoor)), 0, 'no allowance stands');
     assertEq(front.lastEntry(), 2, 'plain listing used front paid entry via door');
+    assertEq(feeDoor.paidCalls(), 1, 'plain listing used the door paid entry');
+  }
+
+  /// @dev Credit listing (`creditMode` 1 to 3) on a front that names its pool, as a newer build
+  ///      does for every listing: the adapter pays that pool, the door fills through its paid entry
+  ///      and no approval is made.
+  function test_doorRoute_creditListing_poolNamed_paysAheadAndUsesThePaidEntry() public {
+    front.setNamesEveryPool(true);
+    bytes memory data =
+      abi.encode(address(front), uint256(LISTING), address(feeDoor), FEE_500_PPM, RIG_NET_500);
+    bytes memory expectedCall = abi.encodeCall(
+      IPropAMMFeeDoorPaidEntry.swapPaidWithExtraFees,
+      (
+        address(tokenIn),
+        address(tokenOut),
+        RIG_AMOUNT_IN,
+        RIG_NET_500,
+        block.timestamp,
+        FEE_500_PPM
+      )
+    );
+    vm.expectCall(address(tokenIn), abi.encodeWithSelector(StandardToken.approve.selector), 0);
+    for (uint8 mode = 1; mode <= 3; ++mode) {
+      uint256 snap = vm.snapshotState();
+      front.setCreditMode(mode);
+      assertEq(feeDoor.payPool(), payPool, 'the front names the pool of a credit listing');
+      tokenIn.mint(address(adapter), RIG_AMOUNT_IN + DUST);
+      tokenOut.mint(address(adapter), DUST);
+
+      vm.expectCall(address(feeDoor), expectedCall);
+      (uint256 amountUnused, uint256 amountOut) = adapter.executeEfficientProp(
+        data, RIG_AMOUNT_IN, address(tokenIn), address(tokenOut), recipient
+      );
+
+      assertEq(amountUnused, 0, 'exact-in consumes full input');
+      assertEq(amountOut, RIG_NET_500, 'returns exact net output');
+      assertEq(tokenOut.balanceOf(recipient), RIG_NET_500, 'recipient receives exact net');
+      assertEq(tokenOut.balanceOf(address(feeDoor)), 1 + RIG_FEE_500, 'door keeps exact floor fee');
+      assertEq(tokenIn.balanceOf(payPool), RIG_AMOUNT_IN, 'credit listing pays the pool ahead');
+      assertEq(tokenIn.balanceOf(address(feeDoor)), 1, 'no input passes through the door');
+      assertEq(tokenIn.balanceOf(address(adapter)), DUST, 'input dust untouched');
+      assertEq(tokenOut.balanceOf(address(adapter)), DUST, 'output dust untouched');
+      assertEq(tokenIn.allowance(address(adapter), address(feeDoor)), 0, 'no allowance stands');
+      assertEq(front.lastEntry(), 2, 'credit listing used front paid entry via door');
+      assertEq(feeDoor.paidCalls(), 1, 'credit listing used the door paid entry');
+      vm.revertToStateAndDelete(snap);
+    }
   }
 
   /// @dev Credit listing (`creditMode == 2`, `payPoolOf == 0` as in `relay-entry-with-print.json`)
@@ -401,6 +523,135 @@ contract EfficientPropAdapterFeeDoorTest is Test {
     assertEq(tokenIn.balanceOf(address(adapter)), RIG_AMOUNT_IN);
     assertEq(tokenIn.balanceOf(payPool), 0);
     assertEq(tokenIn.allowance(address(adapter), address(feeDoor)), 0);
+  }
+
+  /// @dev A refusal after the payment on the fee-door route, on each credit mode and on both builds
+  ///      of the front: the pool is paid first wherever the front names it, a listing with no
+  ///      credit mode on both builds and the three with one on the newer build. The front refuses
+  ///      the fill and the whole call is undone: a caller that catches it holds its input, the pool
+  ///      holds none and no approval stands. The same where the door itself refuses after the
+  ///      front's fill, on its net minimum.
+  function test_doorRoute_refusalAfterThePayment_leavesTheInputWhole() public {
+    bytes memory data = abi.encode(address(front), uint256(LISTING), address(feeDoor), FEE_500_PPM);
+    uint256 frontHolds = tokenOut.balanceOf(address(front));
+    tokenIn.mint(address(adapter), RIG_AMOUNT_IN);
+    // five payments under the front's refusal and one under the door's
+    vm.expectCall(
+      address(tokenIn),
+      abi.encodeWithSignature('transfer(address,uint256)', payPool, RIG_AMOUNT_IN),
+      6
+    );
+
+    front.setRevertSwap(true);
+    for (uint256 names; names < 2; ++names) {
+      front.setNamesEveryPool(names == 1);
+      for (uint8 mode; mode <= 3; ++mode) {
+        front.setCreditMode(mode);
+        try adapter.executeEfficientProp(
+          data, RIG_AMOUNT_IN, address(tokenIn), address(tokenOut), recipient
+        ) {
+          revert('a refused fill must not pass');
+        } catch (bytes memory why) {
+          assertEq(why, abi.encodePacked(MockFeeFront.NotEnoughDepth.selector), 'front refuses');
+        }
+        _assertDoorRouteMovedNothing(frontHolds);
+      }
+    }
+
+    // the door's own refusal, after the front's fill paid it the gross: a minimum above the net
+    front.setRevertSwap(false);
+    front.setCreditMode(0);
+    bytes memory dataAboveNet =
+      abi.encode(address(front), uint256(LISTING), address(feeDoor), FEE_500_PPM, RIG_NET_500 + 1);
+    try adapter.executeEfficientProp(
+      dataAboveNet, RIG_AMOUNT_IN, address(tokenIn), address(tokenOut), recipient
+    ) {
+      revert('a fill under its minimum must not pass');
+    } catch (bytes memory why) {
+      assertEq(
+        why,
+        abi.encodeWithSelector(IPropAMMFeeDoor.MinAmountOut.selector, RIG_NET_500, RIG_NET_500 + 1),
+        'door refuses on the net'
+      );
+    }
+    _assertDoorRouteMovedNothing(frontHolds);
+  }
+
+  /// @dev After a refused fill through `feeDoor`: the adapter holds its whole input, the pool and
+  ///      the door hold none of it, the front holds the output it held and no approval stands.
+  function _assertDoorRouteMovedNothing(uint256 frontHolds) internal view {
+    assertEq(tokenIn.balanceOf(address(adapter)), RIG_AMOUNT_IN, 'the input is whole');
+    assertEq(tokenIn.balanceOf(payPool), 0, 'the pool keeps none');
+    assertEq(tokenIn.balanceOf(address(feeDoor)), 1, 'the door keeps none');
+    assertEq(tokenOut.balanceOf(address(front)), frontHolds, 'the front paid nothing');
+    assertEq(tokenOut.balanceOf(address(feeDoor)), 1, 'the door kept no fee');
+    assertEq(tokenIn.allowance(address(adapter), address(feeDoor)), 0, 'no allowance stands');
+  }
+
+  /// @dev A door without the paid entry. Where the front names a pool, the adapter pays it and the
+  ///      door refuses the call it does not have: the whole call is undone, the input whole and the
+  ///      pool unpaid, and nothing is approved. Where the front names none, the same door fills by
+  ///      its pull.
+  function test_doorRoute_doorWithoutThePaidEntry_isRefusedWithTheInputWhole() public {
+    PullOnlyFeeDoor pullDoor = new PullOnlyFeeDoor(address(front), LISTING);
+    bytes memory data = abi.encode(address(front), uint256(LISTING), address(pullDoor), FEE_500_PPM);
+    tokenIn.mint(address(adapter), RIG_AMOUNT_IN);
+
+    // 1. The front names a pool: paid, then refused by the door with no revert data of its own.
+    front.setCreditMode(0);
+    vm.expectCall(
+      address(tokenIn), abi.encodeWithSignature('transfer(address,uint256)', payPool, RIG_AMOUNT_IN)
+    );
+    try adapter.executeEfficientProp(
+      data, RIG_AMOUNT_IN, address(tokenIn), address(tokenOut), recipient
+    ) {
+      revert('a door without the paid entry must not fill a paid input');
+    } catch (bytes memory why) {
+      assertEq(why.length, 0, 'the door has no such entry');
+    }
+    assertEq(tokenIn.balanceOf(address(adapter)), RIG_AMOUNT_IN, 'the input is whole');
+    assertEq(tokenIn.balanceOf(payPool), 0, 'the pool keeps none');
+    assertEq(tokenIn.balanceOf(address(pullDoor)), 0, 'the door keeps none');
+    assertEq(tokenOut.balanceOf(recipient), 0, 'nothing is paid');
+    assertEq(tokenIn.allowance(address(adapter), address(pullDoor)), 0, 'no allowance stands');
+
+    // 2. The front names none (a credit listing on an older build): the door's pull fills it.
+    front.setCreditMode(2);
+    (uint256 amountUnused, uint256 amountOut) = adapter.executeEfficientProp(
+      data, RIG_AMOUNT_IN, address(tokenIn), address(tokenOut), recipient
+    );
+    assertEq(amountUnused, 0, 'exact-in consumes full input');
+    assertEq(amountOut, RIG_GROSS_OUT, 'the pull fills the whole input');
+    assertEq(tokenOut.balanceOf(recipient), RIG_GROSS_OUT, 'recipient is paid');
+    assertEq(tokenIn.balanceOf(payPool), 0, 'the pool is not paid ahead');
+    assertEq(tokenIn.balanceOf(address(adapter)), 0, 'none is left');
+    assertEq(tokenIn.allowance(address(adapter), address(pullDoor)), 0, 'no allowance stands');
+    assertEq(front.lastEntry(), 1, 'the pull');
+  }
+
+  /// @dev The input's kinds on the paid entry: a standard token, USDT (no return value), one that
+  ///      returns nothing and one with a 96-bit allowance each reach the pool by a transfer, and no
+  ///      allowance to the door is left.
+  function test_doorRoute_paidEntry_tokenKinds_reachThePool() public {
+    front.setCreditMode(0);
+    _checkPaidDoorToken(ApprovalTokenBase(address(new StandardToken())), 1000e6);
+    _checkPaidDoorToken(ApprovalTokenBase(address(new ZeroFirstToken())), 1000e6);
+    _checkPaidDoorToken(ApprovalTokenBase(address(new NoReturnToken())), 1000e6);
+    _checkPaidDoorToken(ApprovalTokenBase(address(new Uint96Token())), type(uint96).max - 1);
+  }
+
+  function _checkPaidDoorToken(ApprovalTokenBase tok, uint256 amt) internal {
+    MockPropAMMFeeDoor d =
+      new MockPropAMMFeeDoor(address(front), LISTING, address(tok), address(tokenOut), claimant);
+    tok.mint(address(adapter), amt);
+    bytes memory data = abi.encode(address(front), uint256(LISTING), address(d), FEE_500_PPM);
+    (, uint256 outAmt) =
+      adapter.executeEfficientProp(data, amt, address(tok), address(tokenOut), recipient);
+    assertEq(outAmt, RIG_NET_500);
+    assertEq(d.paidCalls(), 1, 'the door paid entry');
+    assertEq(tok.balanceOf(payPool), amt, 'the pool is paid the whole input');
+    assertEq(tok.balanceOf(address(adapter)), 0, 'none is left');
+    assertEq(tok.allowance(address(adapter), address(d)), 0, 'no allowance stands');
   }
 
   /// @dev Mirrors `FeeDoorNetAndCap.t.sol` `test_minimum_isHeldOnTheNet`: `minOut == net` fills,
@@ -755,7 +1006,7 @@ contract EfficientPropAdapterFeeDoorTest is Test {
     front.setCreditMode(0);
     tokenIn.mint(address(adapter), RIG_AMOUNT_IN);
     bytes memory frontData = abi.encode(address(front), uint256(maxListing));
-    // two calls, the adapter's on the front route and the door's own on the second
+    // two calls, one on each route
     vm.expectCall(address(front), abi.encodeCall(MockFeeFront.payPoolOf, (maxListing)), 2);
     (uint256 frontUnused, uint256 frontOut) = adapter.executeEfficientProp(
       frontData, RIG_AMOUNT_IN, address(tokenIn), address(tokenOut), recipient
