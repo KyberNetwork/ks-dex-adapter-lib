@@ -30,10 +30,11 @@ import '../../libraries/TokenHelper.sol';
 ///      - **Front route** (`data` is 2 words, or `feeDoor == address(0)`): the paid entry is the
 ///        front's `swapExactInPaid` and the allowance entry its `swapSender`. Both pay `recipient`
 ///        and enforce `minOut` (word 4 when 5 words are given, defaulting to 1 when omitted or 0).
-///      An allowance entry is approved for exactly `amountIn`, which it pulls whole, so no
-///      allowance outlives the call, and a paid entry is approved for nothing. No standing
-///      approval: the venue is named by `data`, and this code runs in the executor's frame, which
-///      holds tokens between calls. Every entry fills the whole input or reverts.
+///      An allowance entry is approved for exactly `amountIn`, which the front's and the fee door's
+///      own pull whole, so their allowance does not outlive the call, and a paid entry is approved
+///      for nothing. No standing approval: the venue is named by `data`, which this code does not
+///      check, and it runs in the executor's frame, which holds tokens between calls. Every entry
+///      of a genuine front or door fills the whole input or reverts.
 contract EfficientPropAdapter {
   using TokenHelper for address;
   using CalldataDecoder for bytes;
