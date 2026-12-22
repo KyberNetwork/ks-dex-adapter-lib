@@ -7,6 +7,8 @@ import './IFLAMM.sol';
 import '../../libraries/CalldataDecoder.sol';
 import '../../libraries/TokenHelper.sol';
 
+import {IERC20} from 'openzeppelin-contracts/contracts/interfaces/IERC20.sol';
+
 /// @title EverlongFlammAdapter
 /// @notice KyberSwap DEX adapter for the Everlong FLAMM pool (`everlong-flamm`) on Base:
 ///         exact-input fills against the pool directly, over the pair (pool asset, loan
@@ -20,13 +22,12 @@ import '../../libraries/TokenHelper.sol';
 ///      charged, so re-quoting the venue at `amountIn - amountUnused` returns materially less.
 ///      The venue-level minimum output is 1; KyberSwap's routing layer enforces minReturn.
 ///      The pool is approved for exactly `amountIn` and pulls only what it uses, so a clipped fill
-///      leaves the rest of the allowance standing: it is cleared after the fill, so no allowance to
-///      the pool outlives such a hop, and the next approval of a token that refuses a
-///      nonzero-to-nonzero approval (USDT) is one write. A pool that already holds the input past
-///      its custody takes that instead: it pulls nothing and reports the whole input used, so the
-///      input stays in this frame and the allowance stands. A FLAMM pool pulls from its own caller
-///      alone, so only a later call from this frame can spend it. The input is never pushed: the
-///      pool refuses a pushed input it fills short (`InputUnused`).
+///      leaves the rest of the allowance. A pool that already holds the input past its custody
+///      takes that instead: it pulls nothing and reports the whole input used, so the input stays
+///      in this frame and the whole allowance is left. Whatever is left is cleared after the fill,
+///      so no allowance to the pool outlives a hop, and the next approval of a token that refuses
+///      a nonzero-to-nonzero approval (USDT) is one write. The input is never pushed: the pool
+///      refuses a pushed input it fills short (`InputUnused`).
 contract EverlongFlammAdapter {
   using TokenHelper for address;
   using CalldataDecoder for bytes;
@@ -40,7 +41,7 @@ contract EverlongFlammAdapter {
   /// @param tokenIn Input token address
   /// @param tokenOut Output token address
   /// @param recipient Recipient of the output
-  /// @return amountUnused Input the pool did not pull
+  /// @return amountUnused Input the pool reports it did not use
   /// @return amountOut Amount of tokenOut paid to the recipient
   function executeEverlongFlamm(
     bytes calldata data,
@@ -66,8 +67,9 @@ contract EverlongFlammAdapter {
     }
 
     amountUnused = amountIn - amountInUsed;
-    // the unpulled rest of the approval, cleared; a token that refuses it keeps the swap, which
-    // the approval above already let through
-    if (amountUnused != 0) tokenIn.trySafeApprove(pool, 0);
+    // whatever the pool left of the approval, cleared: the rest of a clipped fill, or all of it
+    // where the pool pulled nothing; a token that refuses the clear keeps the swap, which the
+    // approval above already let through
+    if (IERC20(tokenIn).allowance(address(this), pool) != 0) tokenIn.trySafeApprove(pool, 0);
   }
 }
