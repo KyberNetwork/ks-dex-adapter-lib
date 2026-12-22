@@ -85,8 +85,30 @@ interface IPrintSourceTestViews {
   function MAX_GAP_MS() external view returns (uint256);
 }
 
+/// @notice Test-only entries of the deployed fee-door factory, with its exact signatures.
+interface IPropAMMFeeDoorsTestViews {
+  /// @notice `listing`'s fee door, created where it does not exist yet.
+  function open(uint24 listing) external returns (address door);
+
+  /// @notice `listing`'s fee door address, created or not.
+  function doorOf(uint24 listing) external view returns (address);
+}
+
+/// @notice The fee door's paid entry, with the door's exact signature.
+interface IPropAMMFeeDoorTestEntries {
+  function swapPaidWithExtraFees(
+    address tokenIn,
+    address tokenOut,
+    uint256 amountIn,
+    uint256 minAmountOut,
+    uint256 expiry,
+    uint256 extraFeePpm
+  ) external returns (uint256 amountOut);
+}
+
 /// @notice Fork test of the adapter against an Ethereum front: four fuzzed cases, two per listing
-///         (custody and credit), each through the entry the front names (`payPoolOf`).
+///         (custody and credit), each through the entry the front names (`payPoolOf`), and two
+///         more through the credit listing's fee door, one the deployed factory creates.
 ///
 ///         `_land` seeds version-2 controls (full 32-bit key epoch in bits 136-167 and a fresh
 ///         consent nonce) and pushes a signed 55-byte `PropAMMDesk` quote record carrying the
@@ -128,6 +150,12 @@ contract EfficientPropAdapterTest is Test {
   uint256 constant EARLIER_POOL_STORE =
     0x5b7e76949cacd5346234367c3806fe494a22f183af782d834d5fc4ee5b0f4500;
   uint256 constant DUST = 12_345;
+  /// @dev The fee-door factory deployed on Ethereum: the fee-door cases fill through the door it
+  ///      creates for the credit listing, opened in the fork where the chain holds none yet.
+  IPropAMMFeeDoorsTestViews constant FEE_DOORS =
+    IPropAMMFeeDoorsTestViews(0x85eCC0d5747c76d928AB50AC7697D3B8d99120A4);
+  /// @dev The fee the fee-door cases ask, in parts per million of the gross output.
+  uint256 constant EXTRA_FEE_PPM = 1000;
 
   EfficientPropAdapter adapter;
   address recipient = makeAddr('recipient');
@@ -162,6 +190,18 @@ contract EfficientPropAdapterTest is Test {
     _fuzzFill(CREDIT, WSTETH, WETH, bound(amountIn, 0.01 ether, 0.7 ether));
   }
 
+  /// @dev Credit listing through its fee door, WETH in, wstETH out.
+  function test_creditMode_feeDoor_WETHToWstETH(uint256 amountIn) public {
+    _prepareCredit();
+    _fuzzDoorFill(WETH, WSTETH, bound(amountIn, 0.02 ether, 0.4 ether));
+  }
+
+  /// @dev Credit listing through its fee door, wstETH in, WETH out.
+  function test_creditMode_feeDoor_wstETHToWETH(uint256 amountIn) public {
+    _prepareCredit();
+    _fuzzDoorFill(WSTETH, WETH, bound(amountIn, 0.01 ether, 0.7 ether));
+  }
+
   /// @dev Reject a draw the quote refuses (a return would pass and leave the adapter unexercised),
   ///      else fill it.
   function _fuzzFill(uint24 listing, address tokenIn, address tokenOut, uint256 amountIn) internal {
@@ -172,6 +212,16 @@ contract EfficientPropAdapterTest is Test {
       vm.assume(false);
     }
     _fill(tokenIn, tokenOut, amountIn, listing);
+  }
+
+  /// @dev As `_fuzzFill`, on the credit listing through its fee door.
+  function _fuzzDoorFill(address tokenIn, address tokenOut, uint256 amountIn) internal {
+    try FRONT.quoteFrom(tokenIn, tokenOut, amountIn, CREDIT) returns (uint256 out) {
+      vm.assume(out != 0);
+    } catch {
+      vm.assume(false);
+    }
+    _doorFill(tokenIn, tokenOut, amountIn);
   }
 
   /// @dev What the credit listing needs at this block: the maker's update landed in the fork, and
@@ -259,6 +309,87 @@ contract EfficientPropAdapterTest is Test {
     assertEq(tokenOut.balanceOf(recipient) - recipientBefore, amountOut, 'paid to recipient');
     assertEq(tokenIn.balanceOf(address(adapter)), DUST, 'whole input spent, dust stays');
     assertEq(tokenOut.balanceOf(address(adapter)), DUST, 'output dust untouched');
+  }
+
+  /// @dev The credit listing's fee door, as the deployed factory creates it: the one on chain, or
+  ///      opened in the fork through the factory where the chain holds none yet.
+  function _feeDoor() internal returns (IPropAMMFeeDoor door) {
+    address at = FEE_DOORS.doorOf(CREDIT);
+    if (at.code.length == 0) {
+      emit log_string('fee door: opened in the fork');
+      assertEq(FEE_DOORS.open(CREDIT), at, 'the factory opens the door at its address');
+    } else {
+      emit log_string('fee door: on chain');
+    }
+    door = IPropAMMFeeDoor(at);
+    assertEq(door.FRONT(), address(FRONT), 'the door fills through the front');
+    assertEq(uint256(door.LISTING()), uint256(CREDIT), 'the door fills the credit listing');
+  }
+
+  /// @dev Fill `amountIn` of the credit listing through its fee door at `EXTRA_FEE_PPM`, with dust
+  ///      of both tokens already in the adapter. First under a minimum one above the net, which the
+  ///      door refuses after the front's fill, and after the pool's payment where the front names
+  ///      the pool: the whole input comes back with the revert. Then at the front's quote less the
+  ///      door's fee, through the door's paid entry where the front names the pool, else its pull.
+  function _doorFill(address tokenIn, address tokenOut, uint256 amountIn) internal {
+    IPropAMMFeeDoor door = _feeDoor();
+    uint256 gross = FRONT.quoteFrom(tokenIn, tokenOut, amountIn, CREDIT);
+    (uint256 fee,) = door.feeOf(gross, EXTRA_FEE_PPM);
+    uint256 net = gross - fee;
+    address pool = FRONT.doorView(CREDIT).pool;
+    bool paid = FRONT.payPoolOf(CREDIT) != address(0);
+    assertEq(paid, BUILD_PAYS_CREDIT_AHEAD, 'the entry of this build');
+    bytes memory payment = abi.encodeWithSignature('transfer(address,uint256)', pool, amountIn);
+
+    deal(tokenIn, address(adapter), amountIn + DUST);
+    deal(tokenOut, address(adapter), DUST);
+    uint256 recipientBefore = tokenOut.balanceOf(recipient);
+    uint256 doorBefore = tokenOut.balanceOf(address(door));
+    uint256 poolBefore = tokenIn.balanceOf(pool);
+
+    if (paid) vm.expectCall(tokenIn, payment);
+    bytes memory aboveNet =
+      abi.encode(address(FRONT), uint256(CREDIT), address(door), EXTRA_FEE_PPM, net + 1);
+    try adapter.executeEfficientProp(aboveNet, amountIn, tokenIn, tokenOut, recipient) {
+      revert('a fill under its minimum must not pass');
+    } catch (bytes memory why) {
+      assertEq(bytes4(why), IPropAMMFeeDoor.MinAmountOut.selector, 'the door refuses on the net');
+    }
+    assertEq(tokenIn.balanceOf(address(adapter)), amountIn + DUST, 'the input is whole');
+    assertEq(tokenIn.balanceOf(pool), poolBefore, 'the pool keeps none');
+    assertEq(tokenOut.balanceOf(address(door)), doorBefore, 'the door kept no fee');
+    assertEq(tokenOut.balanceOf(recipient), recipientBefore, 'nothing is paid');
+
+    if (paid) {
+      vm.expectCall(tokenIn, payment);
+      vm.expectCall(
+        address(door),
+        abi.encodeCall(
+          IPropAMMFeeDoorTestEntries.swapPaidWithExtraFees,
+          (tokenIn, tokenOut, amountIn, uint256(1), block.timestamp, EXTRA_FEE_PPM)
+        )
+      );
+    } else {
+      vm.expectCall(
+        address(door),
+        abi.encodeCall(
+          IPropAMMFeeDoor.swapWithExtraFees,
+          (tokenIn, tokenOut, amountIn, uint256(1), block.timestamp, EXTRA_FEE_PPM)
+        )
+      );
+    }
+
+    bytes memory data = abi.encode(address(FRONT), uint256(CREDIT), address(door), EXTRA_FEE_PPM);
+    (uint256 amountUnused, uint256 amountOut) =
+      adapter.executeEfficientProp(data, amountIn, tokenIn, tokenOut, recipient);
+
+    assertEq(amountOut, net, 'fill output is the quote less the fee');
+    assertEq(amountUnused, 0, 'a fill takes the whole input');
+    assertEq(tokenOut.balanceOf(recipient) - recipientBefore, amountOut, 'paid to recipient');
+    assertEq(tokenOut.balanceOf(address(door)) - doorBefore, fee, 'the door keeps the fee');
+    assertEq(tokenIn.balanceOf(address(adapter)), DUST, 'whole input spent, dust stays');
+    assertEq(tokenOut.balanceOf(address(adapter)), DUST, 'output dust untouched');
+    assertEq(IERC20(tokenIn).allowance(address(adapter), address(door)), 0, 'no allowance stands');
   }
 
   /// @dev Write `source`'s kept print at the two prices, now. Its storage slot 0 holds it:
