@@ -21,9 +21,12 @@ import '../../libraries/TokenHelper.sol';
 ///      The venue-level minimum output is 1; KyberSwap's routing layer enforces minReturn.
 ///      The pool is approved for exactly `amountIn` and pulls only what it uses, so a clipped fill
 ///      leaves the rest of the allowance standing: it is cleared after the fill, so no allowance to
-///      a pool `data` named outlives the hop and the next approval of a token that refuses a
-///      nonzero-to-nonzero approval (USDT) is one write. The input is never pushed: the pool
-///      refuses a pushed input it fills short (`InputUnused`).
+///      the pool outlives such a hop, and the next approval of a token that refuses a
+///      nonzero-to-nonzero approval (USDT) is one write. A pool that already holds the input past
+///      its custody takes that instead: it pulls nothing and reports the whole input used, so the
+///      input stays in this frame and the allowance stands. A FLAMM pool pulls from its own caller
+///      alone, so only a later call from this frame can spend it. The input is never pushed: the
+///      pool refuses a pushed input it fills short (`InputUnused`).
 contract EverlongFlammAdapter {
   using TokenHelper for address;
   using CalldataDecoder for bytes;
