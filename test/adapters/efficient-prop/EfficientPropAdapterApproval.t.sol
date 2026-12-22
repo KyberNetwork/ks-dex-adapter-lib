@@ -9,15 +9,13 @@ import 'src/adapters/efficient-prop/EfficientPropAdapter.sol';
 
 /// @notice A front that fills one for one: `swapSender` pulls the whole input from its caller,
 ///         `swapExactInPaid` takes the input already paid to the pool it names, and each pays the
-///         output from its own balance. `doorView` answers the listing's credit mode and pool in
-///         the front's own layout, 25 words, or the earlier build's 24 (`setViewWords`); `entry`
-///         is the entry the last fill took (1 `swapSender`, 2 `swapExactInPaid`).
+///         output from its own balance. `payPoolOf` names the pool a payer sends the input to;
+///         `entry` is the entry the last fill took (1 `swapSender`, 2 `swapExactInPaid`).
 contract MockPropAMMFront {
   using TokenHelper for address;
 
   address public pool;
   uint8 public creditMode;
-  uint256 public viewWords = 25;
   /// @dev The front names its pool for every listing, as a newer build does; unset, it names none
   ///      for a listing with a credit mode, as an older build does.
   bool public namesEveryPool;
@@ -31,10 +29,6 @@ contract MockPropAMMFront {
     creditMode = mode;
   }
 
-  function setViewWords(uint256 words) external {
-    viewWords = words;
-  }
-
   function setNamesEveryPool(bool names) external {
     namesEveryPool = names;
   }
@@ -42,17 +36,6 @@ contract MockPropAMMFront {
   /// @dev The pool a payer sends a fill's input to before the paid entry: zero, the pull.
   function payPoolOf(uint24) external view returns (address) {
     return creditMode == 0 || namesEveryPool ? pool : address(0);
-  }
-
-  /// @dev The view's words: the pool at word 3, the credit mode at word 15, the rest zero.
-  function doorView(uint24) external view returns (bytes memory) {
-    bytes memory ret = new bytes(32 * viewWords);
-    (address p, uint256 mode) = (pool, creditMode);
-    assembly {
-      mstore(add(ret, 128), p)
-      mstore(add(ret, 512), mode)
-      return(add(ret, 32), mload(ret))
-    }
   }
 
   function swapSender(
@@ -171,12 +154,9 @@ contract EfficientPropAdapterApprovalTest is Test {
   }
 
   /// @dev A listing with no credit mode the front names a pool for pays the pool and approves
-  ///      nothing, on either build's view.
+  ///      nothing.
   function test_paidFill_approvesNothing() public {
-    for (uint256 words = 24; words <= 25; ++words) {
-      front.setViewWords(words);
-      _paidFill(0);
-    }
+    _paidFill(0);
   }
 
   function _paidFill(uint8 mode) internal {

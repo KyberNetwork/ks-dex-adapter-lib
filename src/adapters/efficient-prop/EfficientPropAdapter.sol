@@ -17,18 +17,19 @@ import '../../libraries/TokenHelper.sol';
 ///        contract code (`FeeDoorNoCode`) and that its `FRONT()` and `LISTING()` match words 0
 ///        and 1 (`FeeDoorMismatch`), approves `feeDoor` for exactly `amountIn` (`forceApprove`),
 ///        and calls `IPropAMMFeeDoor(feeDoor).swapWithExtraFees(tokenIn, tokenOut, amountIn,
-///        minAmountOut, block.timestamp, extraFeePpm)`. The door handles both plain listings and
-///        credit listings via pull (`transferFrom`), so this adapter never pushes input ahead of
-///        the call. The door enforces `minAmountOut` on the net output and trims any `extraFeePpm`
-///        above 50,000 ppm (5%), never reverting. Because the door pays the net to `msg.sender`,
-///        the adapter forwards `amountOut` to `recipient` when `recipient != address(this)`.
-///      - **Front route** (`data` is 2 words, or `feeDoor == address(0)`): reads
-///        `doorView(listing)` once for the listing's `creditMode` and `pool`: a listing with a
-///        credit mode fills through the front's allowance entry, `swapSender`, so its input moves
-///        only inside the front's own call and a refusal returns it. A listing with none fills
-///        through the paid entry (`swapExactInPaid`) when `pool != address(0)`, else through
-///        `swapSender`. Both entries enforce `minOut` (word 4 when 5 words are given, defaulting
-///        to 1 when omitted or 0).
+///        minAmountOut, block.timestamp, extraFeePpm)`. The door moves the input itself, from its
+///        caller (`transferFrom`), on plain and credit listings alike, so this adapter never
+///        pushes input ahead of the call. The door enforces `minAmountOut` on the net output and
+///        trims any `extraFeePpm` above 50,000 ppm (5%), never reverting. Because the door pays the
+///        net to `msg.sender`, the adapter forwards `amountOut` to `recipient` when
+///        `recipient != address(this)`.
+///      - **Front route** (`data` is 2 words, or `feeDoor == address(0)`): asks the front which
+///        pool to pay (`payPoolOf(listing)`). Where it names one, the adapter sends the input there
+///        and fills through the paid entry (`swapExactInPaid`), the next call and in this frame, so
+///        a refusal undoes the payment with it. Where it names none, the fill goes through the
+///        allowance entry, `swapSender`. The front picks for its own build and the listing's
+///        credit mode, so the adapter reads neither. Both entries enforce `minOut` (word 4 when 5
+///        words are given, defaulting to 1 when omitted or 0).
 ///      The allowance entry is approved for exactly `amountIn`, which it pulls whole, so no
 ///      allowance outlives the call. No standing approval: the venue is named by `data`, and this
 ///      code runs in the executor's frame, which holds tokens between calls. Every entry fills the
@@ -104,9 +105,8 @@ contract EfficientPropAdapter {
       return (0, amountOut);
     }
 
-    // a listing with a credit mode is never paid ahead of the call
-    IPropAMMFront.DoorViewHead memory v = front.doorView(listing);
-    address pool = v.creditMode == 0 ? v.pool : address(0);
+    // the front names the pool where its paid entry takes the listing, and zero where the pull does
+    address pool = front.payPoolOf(listing);
     if (pool != address(0)) {
       tokenIn.safeTransfer(pool, amountIn);
       amountOut = front.swapExactInPaid(
