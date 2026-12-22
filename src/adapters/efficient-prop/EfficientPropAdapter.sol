@@ -11,29 +11,29 @@ import '../../libraries/TokenHelper.sol';
 /// @title EfficientPropAdapter
 /// @notice KyberSwap DEX adapter for Efficient PropAMM listings (`efficient-prop`): exact-input
 ///         fills of one listing, either direction of its pair, through the listing's fee door
-///         (`swapWithExtraFees`) when named, or directly through the front otherwise.
-/// @dev Two routes, chosen from `data`:
+///         when named, or directly through the front otherwise.
+/// @dev Two routes, chosen from `data`. Each asks the front which pool to pay
+///      (`payPoolOf(listing)`). Where it names one, the adapter sends the input there and fills
+///      through the route's paid entry, the next call and in this frame, so a refusal undoes the
+///      payment with it. Where it names none, the fill goes through the route's allowance entry,
+///      which pulls the input. The front picks for its own build and the listing's credit mode, so
+///      the adapter reads neither.
 ///      - **Fee door route** (`data` carries a nonzero `feeDoor`): verifies `feeDoor` holds
 ///        contract code (`FeeDoorNoCode`) and that its `FRONT()` and `LISTING()` match words 0
-///        and 1 (`FeeDoorMismatch`), approves `feeDoor` for exactly `amountIn` (`forceApprove`),
-///        and calls `IPropAMMFeeDoor(feeDoor).swapWithExtraFees(tokenIn, tokenOut, amountIn,
-///        minAmountOut, block.timestamp, extraFeePpm)`. The door moves the input itself, from its
-///        caller (`transferFrom`), on plain and credit listings alike, so this adapter never
-///        pushes input ahead of the call. The door enforces `minAmountOut` on the net output and
-///        trims any `extraFeePpm` above 50,000 ppm (5%), never reverting. Because the door pays the
-///        net to `msg.sender`, the adapter forwards `amountOut` to `recipient` when
-///        `recipient != address(this)`.
-///      - **Front route** (`data` is 2 words, or `feeDoor == address(0)`): asks the front which
-///        pool to pay (`payPoolOf(listing)`). Where it names one, the adapter sends the input there
-///        and fills through the paid entry (`swapExactInPaid`), the next call and in this frame, so
-///        a refusal undoes the payment with it. Where it names none, the fill goes through the
-///        allowance entry, `swapSender`. The front picks for its own build and the listing's
-///        credit mode, so the adapter reads neither. Both entries enforce `minOut` (word 4 when 5
-///        words are given, defaulting to 1 when omitted or 0).
-///      The allowance entry is approved for exactly `amountIn`, which it pulls whole, so no
-///      allowance outlives the call. No standing approval: the venue is named by `data`, and this
-///      code runs in the executor's frame, which holds tokens between calls. Every entry fills the
-///      whole input or reverts.
+///        and 1 (`FeeDoorMismatch`), before any token moves. The paid entry is the door's
+///        `swapPaidWithExtraFees` and the allowance entry its `swapWithExtraFees`, each called
+///        with `(tokenIn, tokenOut, amountIn, minAmountOut, block.timestamp, extraFeePpm)`. A door
+///        without the paid entry reverts the call, and the payment with it. The door enforces
+///        `minAmountOut` on the net output and trims any `extraFeePpm` above 50,000 ppm (5%),
+///        never reverting. Because the door pays the net to `msg.sender`, the adapter forwards
+///        `amountOut` to `recipient` when `recipient != address(this)`.
+///      - **Front route** (`data` is 2 words, or `feeDoor == address(0)`): the paid entry is the
+///        front's `swapExactInPaid` and the allowance entry its `swapSender`. Both pay `recipient`
+///        and enforce `minOut` (word 4 when 5 words are given, defaulting to 1 when omitted or 0).
+///      An allowance entry is approved for exactly `amountIn`, which it pulls whole, so no
+///      allowance outlives the call, and a paid entry is approved for nothing. No standing
+///      approval: the venue is named by `data`, and this code runs in the executor's frame, which
+///      holds tokens between calls. Every entry fills the whole input or reverts.
 contract EfficientPropAdapter {
   using TokenHelper for address;
   using CalldataDecoder for bytes;
@@ -96,9 +96,19 @@ contract EfficientPropAdapter {
       }
       uint256 extraFeePpm = len >= 128 ? data.decodeUint256(3) : 0;
 
-      tokenIn.forceApprove(feeDoor, amountIn);
-      amountOut =
-        door.swapWithExtraFees(tokenIn, tokenOut, amountIn, minOut, block.timestamp, extraFeePpm);
+      // as on the front route: the pool the front names is paid ahead of the door's paid entry, and
+      // where it names none the door pulls the input under an approval of exactly that much
+      address payPool = front.payPoolOf(listing);
+      if (payPool != address(0)) {
+        tokenIn.safeTransfer(payPool, amountIn);
+        amountOut = door.swapPaidWithExtraFees(
+          tokenIn, tokenOut, amountIn, minOut, block.timestamp, extraFeePpm
+        );
+      } else {
+        tokenIn.forceApprove(feeDoor, amountIn);
+        amountOut =
+          door.swapWithExtraFees(tokenIn, tokenOut, amountIn, minOut, block.timestamp, extraFeePpm);
+      }
       if (recipient != address(this)) {
         tokenOut.safeTransfer(recipient, amountOut);
       }

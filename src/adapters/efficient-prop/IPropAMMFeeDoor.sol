@@ -5,7 +5,8 @@ pragma solidity ^0.8.0;
 /// @notice Minimal surface of one listing's fee door (`PropAMMFeeDoor`): exact-input fill of that
 ///         listing on which the caller names `extraFeePpm` (parts per million of gross output),
 ///         kept by the door for its fixed claimant while the net is sent to `msg.sender`.
-/// @dev Selector of `swapWithExtraFees` is `0x9e51844f`; topic of `ExtraFeeTaken` is
+/// @dev Selector of `swapWithExtraFees` is `0x9e51844f` and of `swapPaidWithExtraFees`
+///      `0x2fe9ed24`; topic of `ExtraFeeTaken` is
 ///      `0xed665031e4fcde2b3bd64646c0471a50a67d44827d133fff5bff723a473cd504`.
 interface IPropAMMFeeDoor {
   event ExtraFeeTaken(
@@ -34,6 +35,19 @@ interface IPropAMMFeeDoor {
     uint256 expiry,
     uint256 extraFeePpm
   ) external payable returns (uint256 amountOut);
+
+  /// @notice `swapWithExtraFees` with `amountIn` already sent to the pool the front names for this
+  ///         door's listing (`payPoolOf`), which the pool's own input check proves: the door moves
+  ///         no input. A refusal returns nothing, so a payer sends and calls in one frame, with no
+  ///         call between, and reverts that frame with the refusal.
+  function swapPaidWithExtraFees(
+    address tokenIn,
+    address tokenOut,
+    uint256 amountIn,
+    uint256 minAmountOut,
+    uint256 expiry,
+    uint256 extraFeePpm
+  ) external returns (uint256 amountOut);
 
   function payPool() external view returns (address);
 
