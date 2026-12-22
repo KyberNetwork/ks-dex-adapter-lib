@@ -51,7 +51,30 @@ interface IPropAMMFrontTestViews {
 }
 
 interface ICreditPoolTestViews {
+  /// @notice A token as an earlier pool's `tokenConfig` answers it.
+  struct TokenConfig {
+    address token;
+    uint8 decimals;
+    uint64 swapPriceBandWad;
+    uint64 feeFloorWad;
+    uint256 maxSwapNotional;
+    uint256 reserveTarget;
+    uint256 minSupplyBatch;
+    uint256 held;
+    uint8 partner;
+    uint8 pairId;
+    bool debtFree;
+  }
+
   function priceFeed() external view returns (address);
+
+  function poolCodeVersion() external view returns (uint32);
+
+  /// @notice An earlier pool's tracked custody is `held`.
+  function tokenConfig(uint8 t) external view returns (TokenConfig memory);
+
+  /// @notice The `poolCodeVersion() == 5` pool's tracked custody.
+  function custodyOf(uint8 t) external view returns (uint128 custody, uint128 idleFloor);
 }
 
 interface IUsdFeedTestViews {
@@ -66,8 +89,10 @@ interface IPrintSourceTestViews {
 ///         (custody and credit), each through the entry the front names (`payPoolOf`).
 ///
 ///         `_land` seeds version-2 controls (full 32-bit key epoch in bits 136-167 and a fresh
-///         consent nonce) and pushes a 55-byte `PropAMMDesk` quote record carrying the 128-bit
-///         quote high half. `setUp()` skips the fork suite when `FRONT` or `BLOCK` is unset.
+///         consent nonce) and pushes a signed 55-byte `PropAMMDesk` quote record carrying the
+///         128-bit quote high half. `setUp()` skips the fork suite when `FRONT` or `BLOCK` is unset.
+///         The credit cases log what they run: the signed word, the price source or none, and the
+///         pool's store.
 ///
 ///         RPC: reads `RPC_1` and falls back to `PUBLIC_RPC` where unset or empty.
 contract EfficientPropAdapterTest is Test {
@@ -98,10 +123,10 @@ contract EfficientPropAdapterTest is Test {
   /// @dev The `poolCodeVersion() == 5` pool's ERC-7201 namespace (`FLAMMStore.LOCATION`,
   ///      `src/protocol/libraries/FLAMMStore.sol:415-417` at deployed core `3757f34c24`):
   ///      `Word 5: uint128 custody0 [0..127] | uint128 custody1 [128..255]` (`POOL_STORE + 5`).
-  ///      The fork suite skips cleanly while `FRONT == address(0)` or `BLOCK == 0`; any live fork
-  ///      run must point `CREDIT` and `BLOCK` at a `poolCodeVersion() == 5` pool (not the legacy
-  ///      block 26503412 pool).
   uint256 constant POOL_STORE = 0x66e1aa94c25031b00d0e35deb1238fde21f1c28224922a560b8447ef3547a900;
+  /// @dev An earlier pool's namespace: the same custody word is at `EARLIER_POOL_STORE + 3`.
+  uint256 constant EARLIER_POOL_STORE =
+    0x5b7e76949cacd5346234367c3806fe494a22f183af782d834d5fc4ee5b0f4500;
   uint256 constant DUST = 12_345;
 
   EfficientPropAdapter adapter;
@@ -158,13 +183,29 @@ contract EfficientPropAdapterTest is Test {
   }
 
   /// @dev Add `amount` WETH to the pool's custody: the tokens, and the custody word that the front's
-  ///      room check reads (the pool's own record, not its token balance).
+  ///      room check reads (the pool's own record, not its token balance). `poolCodeVersion()` says
+  ///      which store holds that word, and the pool's own view of its custody checks the pick, before
+  ///      the write and after it.
   function _fundWeth(address pool, uint256 amount) internal {
-    deal(WETH, pool, WETH.balanceOf(pool) + amount);
-    bytes32 slot = bytes32(POOL_STORE + 5);
+    uint32 version = ICreditPoolTestViews(pool).poolCodeVersion();
+    if (version == 5) emit log_named_uint('pool store: word 5, code version', version);
+    else emit log_named_uint('pool store: word 3, code version', version);
+    bytes32 slot = bytes32(version == 5 ? POOL_STORE + 5 : EARLIER_POOL_STORE + 3);
     uint256 word = uint256(vm.load(pool, slot));
+    assertEq(word & type(uint128).max, _custodyOf(pool, version, 0), 'custody word, token 0');
+    assertEq(word >> 128, _custodyOf(pool, version, 1), 'custody word, token 1');
+
+    deal(WETH, pool, WETH.balanceOf(pool) + amount);
     uint256 held1 = (word >> 128) + amount;
     vm.store(pool, slot, bytes32((held1 << 128) | (word & type(uint128).max)));
+    assertEq(_custodyOf(pool, version, 1), held1, 'the pool reads the funded custody');
+  }
+
+  /// @dev The custody of token `t` as the pool's own view answers it, by the pool's code version.
+  function _custodyOf(address pool, uint32 version, uint8 t) internal view returns (uint256) {
+    if (version != 5) return ICreditPoolTestViews(pool).tokenConfig(t).held;
+    (uint128 custody,) = ICreditPoolTestViews(pool).custodyOf(t);
+    return custody;
   }
 
   /// @dev Quote `amountIn` at the front, fill it through the adapter with dust of both tokens
@@ -220,11 +261,36 @@ contract EfficientPropAdapterTest is Test {
     assertEq(tokenOut.balanceOf(address(adapter)), DUST, 'output dust untouched');
   }
 
+  /// @dev Write `source`'s kept print at the two prices, now. Its storage slot 0 holds it:
+  ///      - `StorkPrintSource` (`MAX_GAP_MS() == 0`, overrides `_keptPrint`):
+  ///        [0-63] message time in us | [64-126] base price | [127-189] quote price, each 8 decimals.
+  ///      - `PrintSourceBase` two-leg sources (`MAX_GAP_MS() > 0`):
+  ///        [0-47] base time, ms | [48-95] quote time, ms | [96-111] base conf | [112-127] quote conf
+  ///        | [128-190] base price | [191-253] quote price, each 8 decimals.
+  function _keepPrint(address source, uint256 nowMs, uint256 pa, uint256 pb) internal {
+    uint256 kept = IPrintSourceTestViews(source).MAX_GAP_MS() == 0
+      ? (nowMs * 1000) | (pa << 64) | (pb << 127)
+      : nowMs | (nowMs << 48) | (pa << 128) | (pb << 191);
+    vm.store(source, bytes32(0), bytes32(kept));
+  }
+
+  /// @dev `q` signed by the desk's word key, as `r`, `s`, `v` after the record: a listing fenced by
+  ///      the word fills on no other, an unfenced one takes it too. A test key is stored as the word
+  ///      key, in the low 160 bits of the desk's storage slot 3.
+  function _signed(address desk, bytes memory q) internal returns (bytes memory) {
+    (address key, uint256 pk) = makeAddrAndKey('word key');
+    uint256 held = uint256(vm.load(desk, bytes32(uint256(3)))) >> 160 << 160;
+    vm.store(desk, bytes32(uint256(3)), bytes32(held | uint160(key)));
+    (uint8 v, bytes32 r, bytes32 s) =
+      vm.sign(pk, keccak256(abi.encodePacked(hex'1900', desk, block.chainid, q)));
+    return abi.encodePacked(q, r, s, v);
+  }
+
   /// @dev The maker's update of `listing` in this block, as its desk's pusher and the price poster
-  ///      land it: the price source's kept print at the pool feed's prices, now; version-2 controls
-  ///      with the full 32-bit key epoch and a fresh consent nonce (no legacy depth words); then
-  ///      the desk's 55-byte quote record carrying the 64-bit high half of the 128-bit quote, pushed by the
-  ///      pusher for this block and its coinbase.
+  ///      land it: where the listing names a price source, its kept print at the pool feed's prices,
+  ///      now; version-2 controls with the full 32-bit key epoch and a fresh consent nonce (no legacy
+  ///      depth words); then the desk's 55-byte quote record carrying the 64-bit high half of the
+  ///      128-bit quote, signed and pushed by the pusher for this block and its coinbase.
   function _land(uint24 listing) internal {
     IPropAMMFrontTestViews.DoorView memory v = FRONT.doorView(listing);
     // the pair's base is token 0 where the pair word's bit 8 is set
@@ -237,20 +303,16 @@ contract EfficientPropAdapterTest is Test {
     uint256 pa = baseUsd / 1e10;
     uint256 pb = quoteUsd / 1e10;
     // the listing's price source at the CREATE3 address of its id (record word 10, bits 0-31) off
-    // the front: storage slot 0 holds the kept print.
-    // - `StorkPrintSource` (`MAX_GAP_MS() == 0`, overrides `_keptPrint`):
-    //   [0-63] message time in us | [64-126] base price | [127-189] quote price, each 8 decimals.
-    // - `PrintSourceBase` two-leg sources (`MAX_GAP_MS() > 0`):
-    //   [0-47] base time, ms | [48-95] quote time, ms | [96-111] base conf | [112-127] quote conf
-    //   | [128-190] base price | [191-253] quote price, each 8 decimals.
+    // the front; an id of 0 names none, and there is no print to write.
     uint256 rec = uint256(keccak256(abi.encode(uint256(listing), STORE + RECORDS)));
-    address source = CREATE3.predictDeterministicAddress(
-      bytes32(uint256(vm.load(address(FRONT), bytes32(rec + 10))) & 0xffffffff), address(FRONT)
-    );
-    uint256 kept = IPrintSourceTestViews(source).MAX_GAP_MS() == 0
-      ? (nowMs * 1000) | (pa << 64) | (pb << 127)
-      : nowMs | (nowMs << 48) | (pa << 128) | (pb << 191);
-    vm.store(source, bytes32(0), bytes32(kept));
+    uint256 sourceId = uint256(vm.load(address(FRONT), bytes32(rec + 10))) & 0xffffffff;
+    if (sourceId == 0) {
+      emit log_string('price source: none');
+    } else {
+      emit log_named_uint('price source: id', sourceId);
+      address source = CREATE3.predictDeterministicAddress(bytes32(sourceId), address(FRONT));
+      _keepPrint(source, nowMs, pa, pb);
+    }
     // the front's price of the pair: the cross at 12 decimals, in its unit of 10^24
     uint256 p36 = pa * 1e12 / pb * 1e24;
 
@@ -294,11 +356,11 @@ contract EfficientPropAdapterTest is Test {
     }
     m >>= e;
     if (block.coinbase == address(0)) vm.coinbase(makeAddr('builder'));
-    // 55-byte `PropAMMDesk` quote record Q: flags 0, pair slot, desk epoch, version 1, 16-byte
-    // quote (high half, price, 50 ppm bid/ask offsets), maker time ms, life code 7 (30 s),
-    // coinbase, and target block low 32 bits.
+    // 55-byte `PropAMMDesk` quote record Q: flags 1 (bit 0: the record is signed), pair slot, desk
+    // epoch, version 1, 16-byte quote (high half, price, 50 ppm bid/ask offsets), maker time ms,
+    // life code 7 (30 s), coinbase, and target block low 32 bits.
     bytes memory q = abi.encodePacked(
-      uint8(0),
+      uint8(1),
       v.wordIndex,
       uint32((deskWord >> 160) & 0x7fffffff),
       uint16(1),
@@ -312,6 +374,8 @@ contract EfficientPropAdapterTest is Test {
       uint32(block.number)
     );
     assertEq(q.length, 55);
+    emit log_string('signed word: test word key');
+    q = _signed(desk, q);
     vm.prank(address(uint160(deskWord)));
     (bool ok,) = desk.call(q);
     assertTrue(ok);
