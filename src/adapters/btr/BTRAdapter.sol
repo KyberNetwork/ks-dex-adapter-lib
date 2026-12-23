@@ -5,14 +5,15 @@ import '../../libraries/CalldataDecoder.sol';
 import '../../libraries/TokenHelper.sol';
 import './IBTRPool.sol';
 
-/// @notice BTR AIMM adapter. Calls `Pool.swap_qe` directly: the BTR Router holds no swap lane, so a
-///         routed swap would reach the pool from an unauthorized sender.
-/// @dev data = abi.encode(pool, deadline). The pool pulls exactly `amountIn`, so the approval is
-///      fully consumed and nothing is left unused.
+/// @notice Swaps any listed pair on a BTR AIMM pool. Calls the pool directly: while a leg is
+///         `SWAP_GATED` the pool admits only allowlisted callers, which the BTR Router is not.
+/// @dev The pool takes native tokens as msg.value and pulls ERC-20s with transferFrom. It takes
+///      exactly `amountIn` and pays `recipient`, so `amountUnused` is 0.
 contract BTRAdapter {
   using TokenHelper for address;
   using CalldataDecoder for bytes;
 
+  /// @param data abi.encode(address pool)
   function executeBTR(
     bytes calldata data,
     uint256 amountIn,
@@ -21,8 +22,16 @@ contract BTRAdapter {
     address recipient
   ) external payable returns (uint256 amountUnused, uint256 amountOut) {
     address pool = data.decodeAddress(0);
-    uint256 deadline = data.decodeUint256(1);
-    tokenIn.forceApprove(pool, amountIn);
-    amountOut = IBTRPool(pool).swap_qe(tokenIn, tokenOut, amountIn, 1, recipient, deadline);
+
+    uint256 value;
+    if (tokenIn.isNative()) {
+      value = amountIn;
+    } else {
+      tokenIn.forceApprove(pool, amountIn);
+    }
+
+    amountOut = IBTRPool(pool).swap_qe{value: value}(
+      tokenIn, tokenOut, amountIn, 1, recipient, block.timestamp
+    );
   }
 }

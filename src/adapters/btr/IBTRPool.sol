@@ -3,7 +3,7 @@ pragma solidity ^0.8.0;
 
 /// @notice Subset of the BTR AIMM pool interface (`IPool`).
 interface IBTRPool {
-  /// @dev Mirrors `IPool.SwapQuote`. `amountOut` is the only field the adapter test reads.
+  /// @dev Mirrors `IPool.SwapQuote`. `amountOut` is the only field the tests read.
   struct SwapQuote {
     uint256 amountOut;
     uint256 amountIn;
@@ -20,9 +20,8 @@ interface IBTRPool {
     uint256[] hopPrices;
   }
 
-  /// @notice Exact-in swap. Pulls `amountIn` of `tokenIn` from `msg.sender`, pays `tokenOut` to
-  ///         `recipient`. Reverts `NotAuthorized()` when a leg is `SWAP_GATED` and the caller
-  ///         lacks the swap lane, `Expired()` past `deadline`.
+  /// @notice Exact-in swap. Takes `amountIn` of `tokenIn` from `msg.sender` and pays `tokenOut` to
+  ///         `recipient`. Native tokens are 0xEeee...EEeE and come in as msg.value.
   function swap_qe(
     address tokenIn,
     address tokenOut,
@@ -37,6 +36,4 @@ interface IBTRPool {
     external
     view
     returns (SwapQuote memory);
-
-  function getRiskFlags(address token) external view returns (uint16);
 }
