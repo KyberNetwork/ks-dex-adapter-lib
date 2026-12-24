@@ -50,13 +50,13 @@ library DepletedAssetUtils {
     uint256 missing
   ) private pure returns (uint256 calculatedBalance) {
     uint256 fee = QuadraticSwapFees.calculateSwapFeeBipsQ64(amountIn, reserve, referenceReserve);
+    uint256 feeAdjustedBalance =
+      balance - AmmalgamMath.ceilDiv(amountIn * fee, QuadraticSwapFees.BIPS_Q64);
 
-    if (balance * BUFFER < missing * BUFFER_NUMERATOR) {
-      calculatedBalance = ((balance - missing) * QuadraticSwapFees.BIPS_Q64 - amountIn * fee)
-        * BUFFER_NUMERATOR / QuadraticSwapFees.BIPS_Q64;
+    if (feeAdjustedBalance * BUFFER < missing * BUFFER_NUMERATOR) {
+      calculatedBalance = (feeAdjustedBalance - missing) * BUFFER_NUMERATOR;
     } else {
-      calculatedBalance =
-        (balance * QuadraticSwapFees.BIPS_Q64 - amountIn * fee) / QuadraticSwapFees.BIPS_Q64;
+      calculatedBalance = feeAdjustedBalance;
     }
   }
 
@@ -85,7 +85,11 @@ library DepletedAssetUtils {
     ) {
       actual = AmmalgamMath.ceilDiv(adjusted, BUFFER_NUMERATOR - BUFFER);
     } else {
-      actual = AmmalgamMath.ceilDiv(adjusted, BUFFER_NUMERATOR) + missing;
+      // the smallest depleted balance, or the smallest one that is not depleted if lower
+      actual = AmmalgamMath.min(
+        AmmalgamMath.ceilDiv(adjusted, BUFFER_NUMERATOR) + missing,
+        AmmalgamMath.ceilDiv(missing * BUFFER_NUMERATOR, BUFFER)
+      );
     }
   }
 }
