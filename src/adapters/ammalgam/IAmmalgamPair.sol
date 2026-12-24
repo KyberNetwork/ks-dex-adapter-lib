@@ -5,7 +5,7 @@ interface IAmmalgamPair {
   function getReserves()
     external
     view
-    returns (uint112 reserveXAssets, uint112 reserveYAssets, uint32 lastTimestamp);
+    returns (uint112 reserveXAssets, uint112 reserveYAssets, uint32 lastLendingTimestamp);
 
   function referenceReserves()
     external

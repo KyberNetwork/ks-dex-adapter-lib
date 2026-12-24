@@ -85,7 +85,11 @@ library DepletedAssetUtils {
     ) {
       actual = AmmalgamMath.ceilDiv(adjusted, BUFFER_NUMERATOR - BUFFER);
     } else {
-      actual = AmmalgamMath.ceilDiv(adjusted, BUFFER_NUMERATOR) + missing;
+      // the smallest depleted balance, or the smallest one that is not depleted if lower
+      actual = AmmalgamMath.min(
+        AmmalgamMath.ceilDiv(adjusted, BUFFER_NUMERATOR) + missing,
+        AmmalgamMath.ceilDiv(missing * BUFFER_NUMERATOR, BUFFER)
+      );
     }
   }
 }

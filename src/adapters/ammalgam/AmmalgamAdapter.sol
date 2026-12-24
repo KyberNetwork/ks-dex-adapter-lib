@@ -18,6 +18,7 @@ contract AmmalgamAdapter {
   uint256 private constant DEPOSIT_Y = 2;
   uint256 private constant BORROW_X = 4;
   uint256 private constant BORROW_Y = 5;
+  /// @dev A swap accrues lending interest once this long has passed since the last accrual
   uint32 private constant INTEREST_PERIOD_FOR_SWAP = 1 days - 1;
 
   /// @dev `data` is `abi.encode(pool)`.
@@ -29,7 +30,6 @@ contract AmmalgamAdapter {
     address recipient
   ) external payable returns (uint256 amountUnused, uint256 amountOut) {
     if (data.length != 32) revert InvalidDataLength();
-    amountUnused = 0;
 
     IAmmalgamPair pair = IAmmalgamPair(data.decodeAddress(0));
     bool xToY = tokenIn < tokenOut;
@@ -45,6 +45,8 @@ contract AmmalgamAdapter {
     }
   }
 
+  /// @dev getReserves and referenceReserves already preview the state the swap will use. The lending
+  ///      totals include interest only when the swap would accrue it.
   function _computeExpectedSwapOutAmount(uint256 amountIn, IAmmalgamPair pair, bool xToY)
     internal
     view
